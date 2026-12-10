@@ -3055,40 +3055,64 @@ def _render_user_bundles(chat_id, message_id=None):
     else:
         bot.send_message(chat_id, text, reply_markup=markup, parse_mode="HTML")
 
+def _bundle_detail_chunks(bundle, channels, limit=3500):
+    """Build Telegram-safe text pages for offer details and included channel names."""
+    title = escape((bundle.get('title') or 'Offer')[:100])
+    raw_description = (bundle.get('description') or '').strip()
+    description = escape(raw_description[:450])
+    intro = (
+        f"🎉 <b>{title}</b>\n"
+        f"💰 Fixed price: <b>₹{int(bundle.get('price', 0))}</b>\n"
+        f"⏱ Duration: <b>{escape(_bundle_duration_label(bundle))}</b>\n"
+        f"📦 Included groups/channels: <b>{len(channels)}</b>"
+    )
+    if description:
+        # Keep each page comfortably below Telegram's 4096-character text limit.
+        intro += f"\n\n{description}"
+
+    lines = [f"{idx}. {escape(ch.get('name') or f'Channel {idx}')}" for idx, ch in enumerate(channels, 1)]
+    if not lines:
+        lines = ["No active channels are attached to this offer."]
+
+    chunks = []
+    current = f"{intro}\n\n<b>Included channels</b>\n"
+    for line in lines:
+        addition = line + "\n"
+        if len(current) + len(addition) > limit and current.strip():
+            chunks.append(current.rstrip())
+            current = "<b>Included channels (continued)</b>\n"
+        current += addition
+    if current.strip():
+        chunks.append(current.rstrip())
+    return chunks
+
+
+def _bundle_preview_caption(bundle, channel=None, index=None, total=None):
+    """Keep media captions short enough for Telegram's 1024-character caption limit."""
+    title = escape((bundle.get('title') or 'Offer')[:80])
+    caption = (
+        f"🎉 <b>{title}</b>\n"
+        f"💰 ₹{int(bundle.get('price', 0))} · {escape(_bundle_duration_label(bundle))}\n"
+        f"📦 {int(bundle.get('_channel_count', 0))} groups/channels"
+    )
+    if channel is not None:
+        name = escape((channel.get('name') or 'Channel')[:80])
+        caption += f"\n\n👁 Preview {index + 1}/{total}: <b>{name}</b>"
+    return caption
+
+
 def _send_bundle_preview_media(chat_id, bundle, channels):
-    """Send bundle preview with numbered channels and attractive UI."""
+    """Send paged bundle details and concise, Telegram-safe media captions."""
     try:
         screenshots = [
             {'type': item['type'], 'file_id': item['file_id'], 'channel': ch}
             for ch in channels for item in _channel_preview_media(ch)
         ]
-        
-        # Build numbered channel list with clean formatting
-        channel_lines = []
-        for idx, ch in enumerate(channels, 1):
-            ch_name = escape(ch.get('name', f'Channel {idx}'))
-            desc = ch.get('description')
-            if desc:
-                channel_lines.append(f"<b>{idx}. {ch_name}</b>\n<i>Description: {escape(desc)}</i>")
-            else:
-                channel_lines.append(f"<b>{idx}. {ch_name}</b>")
-            if idx < len(channels):
-                channel_lines.append("━━━━━━━━━━━━━━━━━━━━")
-        
-        # Build attractive UI with bundle details first
-        text = (
-            f"<b>{escape(bundle.get('title', 'Offer'))}</b>\n\n"
-            f"<b>Price</b>\n"
-            f"₹{int(bundle.get('price', 0))}\n\n"
-            f"<b>Duration</b>\n"
-            f"{escape(_bundle_duration_label(bundle))}\n\n"
-            f"<b>Included channels</b>\n"
-            f"{chr(10).join(channel_lines)}\n\n"
-            f"Select Continue to purchase this offer."
-        )
-        
-        markup = InlineKeyboardMarkup(row_width=5)
-        
+
+        bundle_for_caption = dict(bundle)
+        bundle_for_caption['_channel_count'] = len(channels)
+        chunks = _bundle_detail_chunks(bundle, channels)
+        markup = InlineKeyboardMarkup(row_width=3)
         if screenshots:
             total = len(screenshots)
             markup.row(
@@ -3096,35 +3120,68 @@ def _send_bundle_preview_media(chat_id, bundle, channels):
                 InlineKeyboardButton(f"{1}/{total}", callback_data="noop"),
                 InlineKeyboardButton("▶️", callback_data=f"bundlenext_{bundle['bundle_id']}_0")
             )
-        
         markup.add(
             InlineKeyboardButton("✅ 𝙂𝙀𝙏 𝙊𝙁𝙁𝙀𝙍", callback_data=f"obcheckout_{bundle['bundle_id']}"),
             InlineKeyboardButton("⬅️ 𝘽𝘼𝘾𝙆", callback_data="main_obundles")
         )
         markup.add(InlineKeyboardButton("𝗛𝗼𝗺𝗲", callback_data="main_menu_back"))
         markup.add(InlineKeyboardButton("✖️ Close", callback_data="ui_close"))
-        
+
         if screenshots:
-            # Add initial channel preview
-            first_channel = screenshots[0]['channel'] if screenshots else None
-            first_channel_name = escape(first_channel.get('name', 'Channel 1')) if first_channel else 'Channel 1'
-            initial_text = text + f"\n\n👆 <b>Now viewing: 1. {first_channel_name}</b>"
+            # Send the full included-channel list as ordinary text so 20+ groups
+            # never overflow Telegram's much shorter media-caption limit.
+            for chunk in chunks:
+                detail_msg = bot.send_message(chat_id, chunk, parse_mode="HTML")
+                schedule_delete(chat_id, detail_msg.message_id, MENU_VANISH_SECONDS)
+
             first_item = screenshots[0]
             send_method = bot.send_video if first_item['type'] == 'video' else bot.send_photo
-            msg = send_method(chat_id, first_item['file_id'], caption=initial_text, reply_markup=markup, parse_mode="HTML")
+            caption = _bundle_preview_caption(
+                bundle_for_caption, first_item['channel'], 0, len(screenshots)
+            )
+            msg = send_method(
+                chat_id, first_item['file_id'], caption=caption,
+                reply_markup=markup, parse_mode="HTML"
+            )
+            schedule_delete(chat_id, msg.message_id, MENU_VANISH_SECONDS)
             _bundle_nav_state[chat_id] = {
                 'screenshots': screenshots,
                 'current_index': 0,
                 'bundle_id': bundle['bundle_id'],
                 'message_id': msg.message_id,
-                'text': text,
+                'text': _bundle_preview_caption(bundle_for_caption),
+                'bundle': bundle_for_caption,
                 'channels': channels,
             }
         else:
-            bot.send_message(chat_id, text, reply_markup=markup, parse_mode="HTML")
-            
+            for idx, chunk in enumerate(chunks):
+                detail_msg = bot.send_message(
+                    chat_id, chunk, parse_mode="HTML",
+                    reply_markup=markup if idx == len(chunks) - 1 else None,
+                )
+                schedule_delete(chat_id, detail_msg.message_id, MENU_VANISH_SECONDS)
+
     except Exception as e:
         print(f"[bundle_preview_media] error: {e}")
+        # A bad preview file should not make the whole offer appear unresponsive.
+        try:
+            fallback_markup = InlineKeyboardMarkup()
+            fallback_markup.add(InlineKeyboardButton(
+                "✅ 𝙂𝙀𝙏 𝙊𝙁𝙁𝙀𝙍", callback_data=f"obcheckout_{bundle['bundle_id']}"
+            ))
+            fallback_markup.add(InlineKeyboardButton("⬅️ 𝘽𝘼𝘾𝙆", callback_data="main_obundles"))
+            fallback_markup.add(InlineKeyboardButton("𝗛𝗼𝗺𝗲", callback_data="main_menu_back"))
+            fallback = bot.send_message(
+                chat_id,
+                f"🎉 <b>{escape(bundle.get('title', 'Offer'))}</b>\n"
+                f"💰 Fixed price: <b>₹{int(bundle.get('price', 0))}</b>\n"
+                f"📦 Groups/channels: <b>{len(channels)}</b>\n\n"
+                "Offer preview media is unavailable. You can still continue to checkout.",
+                reply_markup=fallback_markup, parse_mode="HTML",
+            )
+            schedule_delete(chat_id, fallback.message_id, MENU_VANISH_SECONDS)
+        except Exception as fallback_error:
+            print(f"[bundle_preview_media] text fallback failed: {fallback_error}")
 
 
 @bot.callback_query_handler(func=lambda call: call.data.startswith('bundleprev_') or call.data.startswith('bundlenext_'))
@@ -3161,11 +3218,11 @@ def bundle_nav_handler(call):
     # Get channel name for current screenshot
     channels = state.get('channels', [])
     current_channel = screenshots[new_index]['channel']
-    channel_name = escape(current_channel.get('name', f'Channel {new_index + 1}')) if current_channel else f'Channel {new_index + 1}'
+    channel_name = escape((current_channel.get('name') or f'Channel {new_index + 1}')[:80]) if current_channel else f'Channel {new_index + 1}'
     
     # Build caption with channel preview
     base_text = state.get('text', '')
-    preview_text = f"\n\n👆 <b>Now viewing: {new_index + 1}. {channel_name}</b>"
+    preview_text = f"\n\n👁 Preview {new_index + 1}/{total}: <b>{channel_name}</b>"
     
     markup = InlineKeyboardMarkup(row_width=5)
     markup.row(
@@ -3207,6 +3264,10 @@ def _render_bundle_detail(chat_id, message_id, bundle_id, user_view=False):
     channels = _bundle_channels(bundle)
     
     if user_view:
+        if not channels:
+            edit_menu(chat_id, message_id, "❌ This offer has no active channels right now.", reply_markup=None)
+            return
+        _bundle_nav_state.pop(chat_id, None)
         _send_bundle_preview_media(chat_id, bundle, channels)
     else:
         names = "\n".join(f"• {escape(ch.get('name', 'Channel'))}" for ch in channels) or "• No valid channels"
@@ -3236,7 +3297,13 @@ def cb_bundle_detail(call):
 def cb_bundle_buy(call):
     record_seen_user(call.from_user)
     bot.answer_callback_query(call.id)
-    _render_bundle_detail(call.message.chat.id, call.message.message_id, call.data.split('_', 1)[1], True)
+    chat_id = call.message.chat.id
+    cancel_delete(chat_id, call.message.message_id)
+    try:
+        bot.delete_message(chat_id, call.message.message_id)
+    except Exception:
+        pass
+    _render_bundle_detail(chat_id, call.message.message_id, call.data.split('_', 1)[1], True)
 
 def _bundle_prompt(message, prompt, handler, *args):
     msg = send_prompt(ADMIN_ID, prompt)
@@ -6858,9 +6925,10 @@ def _proceed_bundle_payment(chat_id, message_id, bundle):
         'created_at': datetime.now()
     }
     token = str(pending_offer_bundle_checkouts_col.insert_one(doc).inserted_id)
-    lines = '\n'.join(f"• {escape(i['name'])}" for i in snapshot)
-    caption = (f"🧾 <b>{escape(bundle.get('title', 'Offer'))}</b>\n\n{escape(bundle.get('description') or '')}\n\n"
-               f"<b>Included channels:</b>\n{lines}\n\n"
+    short_description = escape((bundle.get('description') or '').strip()[:300])
+    caption = (f"🧾 <b>{escape((bundle.get('title') or 'Offer')[:100])}</b>\n\n"
+               f"{short_description + chr(10) + chr(10) if short_description else ''}"
+               f"📦 Includes <b>{len(snapshot)} groups/channels</b>\n"
                f"⏱ Duration: <b>{escape(_bundle_duration_label(bundle))}</b>\n"
                f"💰 <b>Fixed price: ₹{int(bundle['price'])}</b>\nUPI ID: <code>{UPI_ID}</code>\n\n"
                "Complete the payment, tap 'I Have Paid', then send the receipt screenshot.")
@@ -6908,11 +6976,11 @@ def receive_bundle_screenshot(message, token):
         'screenshot_file_id': message.photo[-1].file_id, 'user_chat_id': message.chat.id,
         'user_name': message.from_user.first_name, 'user_username': message.from_user.username,
     }})
-    lines = '\n'.join(f"• {escape_markdown(i['name'])}" for i in doc.get('items', []))
     caption = ("🔔 *Offer Payment Verification Required!*\n\n"
                f"User: {escape_markdown(message.from_user.first_name)}\n"
-               f"User ID: `{message.from_user.id}`\n\n{lines}\n\n"
+               f"User ID: `{message.from_user.id}`\n\n"
                f"Offer: *{escape_markdown(doc.get('bundle_title', 'Offer'))}*\n"
+               f"Included groups/channels: *{len(doc.get('items', []))}*\n"
                f"Fixed total: *₹{doc.get('amount', 0)}*")
     markup = InlineKeyboardMarkup()
     markup.add(InlineKeyboardButton("✅ 𝘼𝙥𝙥𝙧𝙤𝙫𝙚 𝙊𝙛𝙛𝙚𝙧", callback_data=f"obapp_{token}"))
