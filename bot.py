@@ -2182,9 +2182,16 @@ def _build_plan_selection(ch_data, user_id=None):
     except Exception:
         pass
 
+    cart_items = get_cart(user_id) if user_id else []
     for p_time, p_price in get_ordered_plan_items(ch_data):
         label = format_label(p_time)
-        markup.add(InlineKeyboardButton(f"💳 {label} - ₹{p_price}", callback_data=f"cartadd_{ch_data['channel_id']}_{p_time}"))
+        already_in_cart = any(
+            int(item.get('channel_id', 0)) == int(ch_data['channel_id'])
+            and str(item.get('t')) == str(p_time)
+            for item in cart_items
+        )
+        selected_mark = "✓ " if already_in_cart else ""
+        markup.add(InlineKeyboardButton(f"{selected_mark}💳 {label} - ₹{p_price}", callback_data=f"cartadd_{ch_data['channel_id']}_{p_time}"))
 
     markup.add(InlineKeyboardButton("⬅️ 𝗕𝗮𝗰𝗸 𝘁𝗼 𝗖𝗵𝗮𝗻𝗻𝗲𝗹𝘀", callback_data="cart_browse"))
     markup.add(InlineKeyboardButton("𝗛𝗼𝗺𝗲", callback_data="main_menu_back"))
@@ -2405,7 +2412,7 @@ def build_cart_summary(user_id):
 
     lines = ["<b>Your cart</b>\n"]
     for i in items:
-        lines.append(f"• {escape(i['name'])} — {format_label(i['t'])} — ₹{i['price']}")
+        lines.append(f"✓ {escape(i['name'])} — {format_label(i['t'])} — ₹{i['price']}")
     total = cart_total(items)
     discount, grand_total = bundle_discount(items)
     lines.append(f"\nSubtotal: ₹{total}")
@@ -2533,8 +2540,14 @@ def build_channel_list(user_id, back_to_menu=False):
     recent_channel_ids = recently_added_channel_ids(ADMIN_ID)
     print(f"[build_channel_list] user={user_id} back_to_menu={back_to_menu} channel_count={len(channels)}")
     markup = InlineKeyboardMarkup()
+    cart_channel_ids = {
+        int(item.get('channel_id'))
+        for item in get_cart(user_id)
+        if item.get('channel_id') is not None
+    }
     for i, ch in enumerate(channels, start=1):
-        markup.add(InlineKeyboardButton(channel_button_label(ch, i, recent_channel_ids), callback_data=f"browse_{ch['channel_id']}"))
+        selected_mark = "✓ " if int(ch['channel_id']) in cart_channel_ids else ""
+        markup.add(InlineKeyboardButton(f"{selected_mark}{channel_button_label(ch, i, recent_channel_ids)}", callback_data=f"browse_{ch['channel_id']}"))
 
     if not channels:
         return None, None
@@ -3295,8 +3308,8 @@ def cb_bundle_detail(call):
 
 @bot.callback_query_handler(func=lambda call: call.data.startswith('obuy_'))
 def cb_bundle_buy(call):
-    record_seen_user(call.from_user)
     bot.answer_callback_query(call.id)
+    record_seen_user(call.from_user)
     chat_id = call.message.chat.id
     cancel_delete(chat_id, call.message.message_id)
     try:
@@ -3359,8 +3372,8 @@ def _render_bundle_channel_picker(chat_id, message_id, bundle_id=None):
     selected = {int(x) for x in state.get('channel_ids', [])}
     markup = InlineKeyboardMarkup()
     for ch in get_sorted_channels(ADMIN_ID, include_free=False):
-        mark = '✅' if ch['channel_id'] in selected else '⬜'
-        markup.add(InlineKeyboardButton(f"{mark} {ch['name']}", callback_data=f"obpick_{ch['channel_id']}"))
+        mark = '✓ ' if ch['channel_id'] in selected else ''
+        markup.add(InlineKeyboardButton(f"{mark}{ch['name']}", callback_data=f"obpick_{ch['channel_id']}"))
     markup.add(InlineKeyboardButton("💾 Save Offer", callback_data="obsave"))
     markup.add(InlineKeyboardButton("❌ Cancel", callback_data="oblist"))
     text = f"😍 Select channels for <b>{escape(state.get('title', 'offer'))}</b>.\nSelected: {len(selected)}"
