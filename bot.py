@@ -9842,18 +9842,17 @@ if __name__ == '__main__':
     # skip_pending=True: ignore any updates that piled up while no instance was polling
     # (e.g. during a redeploy), so old messages aren't reprocessed on restart.
     #
-    # infinity_polling normally already retries on most errors, but a 409 Conflict
-    # (another getUpdates poller still active — e.g. the previous Render deploy
-    # hasn't fully stopped yet) can surface as an unhandled ApiTelegramException
-    # that kills the whole process. Render then restarts the dyno immediately,
-    # which just repeats the same race. Wrap it in a retry loop with backoff so a
-    # transient overlap self-heals instead of crash-looping the service.
+    # Telegram long polling can see transient connection resets or read timeouts.
+    # infinity_polling retries those internally; this outer loop handles errors
+    # that escape it, including a temporary 409 while an old Render instance exits.
     backoff = 3
     while True:
         try:
             bot.infinity_polling(
-                timeout=20,
-                long_polling_timeout=10,
+                # Keep the HTTP read timeout above Telegram's maximum long-poll
+                # wait so a slow network response does not abort an active poll.
+                timeout=60,
+                long_polling_timeout=50,
                 skip_pending=True,
                 allowed_updates=[
                     'message', 'edited_message', 'callback_query',
