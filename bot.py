@@ -3988,10 +3988,10 @@ def render_search_results(chat_id, message_id, user_id, keyword, page=0, message
     recent_channel_ids = recently_added_channel_ids(ADMIN_ID)
 
     markup = InlineKeyboardMarkup()
-    for i, ch in enumerate(page_items, start=start + 1):
+    for ch in page_items:
         real_pos = position_map.get(ch['channel_id'])
         label = channel_button_label(ch, real_pos, recent_channel_ids) if real_pos else ch['name']
-        markup.add(InlineKeyboardButton(f"{i}. {label}", callback_data=f"browse_{ch['channel_id']}"))
+        markup.add(InlineKeyboardButton(label, callback_data=f"browse_{ch['channel_id']}"))
 
     nav = []
     if page > 0:
