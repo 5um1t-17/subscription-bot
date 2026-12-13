@@ -2072,6 +2072,28 @@ def _build_rich_input(text, markup, parse_mode="HTML", media=None, media_kind=No
     return InputRichMessage(html=body, media=media)
 
 
+def _edit_rich_media_message(chat_id, message_id, text, markup, media_kind, file_id,
+                             parse_mode="HTML"):
+    """Refresh a rich media menu while keeping its embedded colored buttons."""
+    if InputRichMessage is None or InputRichMessageMedia is None:
+        return False
+    if media_kind == "photo":
+        media_input = InputMediaPhoto(media=file_id)
+    elif media_kind == "video":
+        media_input = InputMediaVideo(media=file_id)
+    else:
+        return False
+    rich = _build_rich_input(text, markup, parse_mode, media=media_input, media_kind=media_kind)
+    if rich is None:
+        return False
+    try:
+        bot.edit_message_text(chat_id=chat_id, message_id=message_id, rich_message=rich)
+        return True
+    except Exception as exc:
+        print(f"[rich_buttons] rich media edit failed; keeping current menu controls: {exc}", flush=True)
+        return False
+
+
 def _rich_send_options(kwargs):
     """Translate sendMessage options that also exist on sendRichMessage."""
     kwargs = dict(kwargs)
@@ -2123,16 +2145,7 @@ def _rich_html_with_keyboard(text, markup):
 
 
 def _is_inline_keyboard_menu(markup):
-    if not isinstance(markup, InlineKeyboardMarkup):
-        return False
-    for row in getattr(markup, "keyboard", None) or []:
-        for button in row:
-            data = str(getattr(button, "callback_data", "") or "")
-            # These screens change a Telegram media object in place as the user
-            # browses; they keep the legacy keyboard to preserve that carousel.
-            if data.startswith(("chprevprev_", "chprevnext_", "pvedprev_", "pvednext_")):
-                return False
-    return True
+    return isinstance(markup, InlineKeyboardMarkup)
 
 
 _send_message_with_reactions = bot.send_message
@@ -2689,12 +2702,17 @@ def cb_channel_preview_navigation(call):
     item = media_items[index]
     media_cls = InputMediaVideo if item['type'] == 'video' else InputMediaPhoto
     try:
-        bot.edit_message_media(
-            media=media_cls(item['file_id'], caption=caption, parse_mode='HTML'),
-            chat_id=call.message.chat.id,
-            message_id=call.message.message_id,
-            reply_markup=markup,
+        updated = _edit_rich_media_message(
+            call.message.chat.id, call.message.message_id, caption, markup,
+            item['type'], item['file_id'], parse_mode='HTML',
         )
+        if not updated:
+            bot.edit_message_media(
+                media=media_cls(item['file_id'], caption=caption, parse_mode='HTML'),
+                chat_id=call.message.chat.id,
+                message_id=call.message.message_id,
+                reply_markup=markup,
+            )
         bot.answer_callback_query(call.id)
     except Exception as e:
         print(f"[channel_preview] carousel edit failed user={call.from_user.id} channel={ch_id}: {e}", flush=True)
@@ -3671,12 +3689,17 @@ def bundle_nav_handler(call):
             caption=base_text + preview_text,
             parse_mode="HTML"
         )
-        bot.edit_message_media(
-            chat_id=chat_id,
-            message_id=state['message_id'],
-            media=media,
-            reply_markup=markup
+        updated = _edit_rich_media_message(
+            chat_id, state['message_id'], base_text + preview_text, markup,
+            item['type'], item['file_id'], parse_mode='HTML',
         )
+        if not updated:
+            bot.edit_message_media(
+                chat_id=chat_id,
+                message_id=state['message_id'],
+                media=media,
+                reply_markup=markup
+            )
         bot.answer_callback_query(call.id)
     except Exception as e:
         print(f"[bundle_nav] error: {e}")
