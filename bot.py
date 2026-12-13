@@ -2505,6 +2505,20 @@ def format_label(total_minutes):
     if mins: parts.append(f"{mins}m")
     return " ".join(parts) if parts else "0m"
 
+def _to_bold_serif(text):
+    """Use Unicode bold serif letters to approximate a Times-style channel name."""
+    styled = []
+    for char in str(text):
+        if "A" <= char <= "Z":
+            styled.append(chr(0x1D400 + ord(char) - ord("A")))
+        elif "a" <= char <= "z":
+            styled.append(chr(0x1D41A + ord(char) - ord("a")))
+        elif "0" <= char <= "9":
+            styled.append(chr(0x1D7CE + ord(char) - ord("0")))
+        else:
+            styled.append(char)
+    return "".join(styled)
+
 def parse_duration_and_price(token):
     """'Days:Hours:Mins:Price' -> (total_minutes_str, price_str). Also accepts
     'Lifetime:Price' (or 'Life:Price' / 'Forever:Price') for a permanent plan.
@@ -2633,7 +2647,7 @@ def _build_plan_selection(ch_data, user_id=None):
     desc_part = f"<br><br><br>📝 <b>About:</b> <b><i>{escape(ch_data['description'])}</i></b>" if ch_data.get('description') else ""
     text = ("<code>Yoo 👀</code>\n\n"
             "<code>Ab yaha tak agaya hai to plan bhi lele dalle 😁</code>"
-            f"<br><br><br>You're joining: <b>{escape(ch_data['name'])}</b> 👇{desc_part}"
+            f"<br><br><br><code>You're joining:</code> <b>{escape(_to_bold_serif(ch_data['name']))}</b> 👇{desc_part}"
             "<br><br>Choose a plan below:")
     return text, markup
 
