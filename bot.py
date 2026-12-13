@@ -21,10 +21,16 @@ except ImportError:
 from PIL import Image, ImageDraw, ImageFont, ImageFilter
 from telebot.types import InlineKeyboardMarkup, InlineKeyboardButton, BotCommand, BotCommandScopeChat, BotCommandScopeDefault, BotCommandScopeChatAdministrators, InputFile, InputMediaPhoto, InputMediaVideo, InputMediaAudio, InputMediaDocument
 try:
-    from telebot.types import InputRichMessage
+    from telebot.types import (
+        InputRichMessage, InputRichMessageMedia, ReplyParameters,
+        LinkPreviewOptions,
+    )
 except ImportError:
     # Keep the bot bootable on hosts that haven't refreshed dependencies yet.
     InputRichMessage = None
+    InputRichMessageMedia = None
+    ReplyParameters = None
+    LinkPreviewOptions = None
 from telebot.handler_backends import BaseMiddleware, CancelUpdate
 from pymongo import ReturnDocument
 from pymongo.errors import DuplicateKeyError
@@ -1902,10 +1908,32 @@ def _clear_pending_review_messages(token, current_admin_msg_id=None):
         except Exception:
             pass
 
-def _update_review_message(chat_id, message_id, text, is_photo=True, delay=APPROVED_VANISH_SECONDS):
+def _update_review_message(chat_id, message_id, text, is_photo=True, delay=APPROVED_VANISH_SECONDS,
+                          message_obj=None):
     """Update admin review message (photo caption or text), remove buttons, and schedule vanish after delay (5 mins)."""
     cancel_delete(chat_id, message_id)
-    if is_photo:
+    is_rich_media = bool(message_obj and getattr(message_obj, "rich_message", None))
+    if is_rich_media and InputRichMessage is not None:
+        try:
+            # Completed review screens no longer need the uploaded receipt or its
+            # action buttons, so replace the rich message body with the result text.
+            bot.edit_message_text(
+                chat_id=chat_id,
+                message_id=message_id,
+                rich_message=InputRichMessage(markdown=text),
+            )
+        except Exception as e:
+            print(f"[_update_review_message] rich review edit failed: {e}", flush=True)
+            try:
+                bot.edit_message_caption(caption=text, chat_id=chat_id, message_id=message_id,
+                                         reply_markup=None, parse_mode="Markdown")
+            except Exception:
+                try:
+                    bot.edit_message_caption(caption=text, chat_id=chat_id, message_id=message_id,
+                                             reply_markup=None)
+                except Exception as fallback_error:
+                    print(f"[_update_review_message] photo caption edit failed: {fallback_error}")
+    elif is_photo:
         try:
             bot.edit_message_caption(caption=text, chat_id=chat_id, message_id=message_id, reply_markup=None, parse_mode="Markdown")
         except Exception:
@@ -1961,34 +1989,274 @@ def edit_menu(chat_id, message_id, text, reply_markup=None, parse_mode=None, del
             schedule_delete(chat_id, msg.message_id, delay)
 
 
+def _rich_button_style(button):
+    label = str(getattr(button, "text", "") or "").lower()
+    if re.search(r"\b(delete|remove|cancel|reject|close|clear|disable|decline)\b", label):
+        return "danger"
+    if re.search(r"\b(save|confirm|approve|pay|checkout|continue|join|enable|add|accept|submit|verify)\b", label):
+        return "success"
+    if re.search(r"\b(back|home|view|search|refresh|browse|previous|next|details|help)\b", label):
+        return "link" if getattr(button, "callback_data", None) is not None else "primary"
+    return "primary"
+
+
+def _rich_buttons_html(markup):
+    """Convert supported inline keyboard buttons to colored in-message buttons."""
+    if not isinstance(markup, InlineKeyboardMarkup):
+        return None
+    parts = []
+    for row in getattr(markup, "keyboard", None) or []:
+        buttons = []
+        for button in row:
+            label = escape(str(getattr(button, "text", "") or ""))
+            callback_data = getattr(button, "callback_data", None)
+            url = getattr(button, "url", None)
+            style = _rich_button_style(button)
+            if callback_data is not None:
+                data = escape(str(callback_data), quote=True)
+                buttons.append(f'<tg-button type="callback_data" style="{style}" data="{data}">{label}</tg-button>')
+            elif url:
+                target = escape(str(url), quote=True)
+                url_style = style if style != "link" else "primary"
+                buttons.append(f'<tg-button type="url" style="{url_style}" url="{target}">{label}</tg-button>')
+            else:
+                # Preserve unsupported Telegram button types by leaving the whole
+                # message on its existing inline keyboard.
+                return None
+        if buttons:
+            parts.append("<tg-button-row>" + "".join(buttons) + "</tg-button-row>")
+    return "".join(parts)
+
+
+def _rich_body(text, parse_mode):
+    mode = getattr(parse_mode, "value", parse_mode)
+    if mode and str(mode).lower() == "html":
+        body = str(text or "")
+    elif mode and str(mode).lower() == "markdown":
+        return "markdown", str(text or "")
+    elif mode is None:
+        body = escape(str(text or ""))
+    else:
+        # MarkdownV2 and entity offsets differ from Rich Message Markdown.
+        return None, None
+    paragraphs = [p for p in body.split("\n\n") if p]
+    return "html", "".join(f"<p>{p.replace(chr(10), '<br>')}</p>" for p in paragraphs)
+
+
+def _build_rich_input(text, markup, parse_mode="HTML", media=None, media_kind=None):
+    buttons_html = _rich_buttons_html(markup)
+    if buttons_html is None:
+        return None
+    content_type, body = _rich_body(text, parse_mode)
+    if content_type is None:
+        return None
+    if media is not None:
+        media_id = "bot_media"
+        if media_kind == "photo":
+            media_tag = f'<img src="tg://photo?id={media_id}"/>'
+        elif media_kind == "video":
+            media_tag = f'<video src="tg://video?id={media_id}"></video>'
+        else:
+            return None
+        if content_type == "markdown":
+            body = media_tag + ("\n\n" + body if body else "") + buttons_html
+        else:
+            if body:
+                media_tag = f"<figure>{media_tag}<figcaption>{body}</figcaption></figure>"
+            body = media_tag + buttons_html
+        media = [InputRichMessageMedia(id=media_id, media=media)]
+    else:
+        body += buttons_html
+    if content_type == "markdown":
+        return InputRichMessage(markdown=body, media=media)
+    return InputRichMessage(html=body, media=media)
+
+
+def _rich_send_options(kwargs):
+    """Translate sendMessage options that also exist on sendRichMessage."""
+    kwargs = dict(kwargs)
+    if kwargs.get("entities") is not None or kwargs.get("caption_entities") is not None:
+        return None
+    options = {}
+    allowed = (
+        "business_connection_id", "message_thread_id", "direct_messages_topic_id",
+        "disable_notification", "protect_content", "allow_paid_broadcast",
+        "message_effect_id", "suggested_post_parameters", "reply_parameters",
+    )
+    for key in allowed:
+        if kwargs.get(key) is not None:
+            options[key] = kwargs[key]
+    reply_to_message_id = kwargs.get("reply_to_message_id")
+    if reply_to_message_id is not None and options.get("reply_parameters") is None:
+        options["reply_parameters"] = ReplyParameters(
+            message_id=reply_to_message_id,
+            allow_sending_without_reply=kwargs.get("allow_sending_without_reply"),
+        )
+    link_options = kwargs.get("link_preview_options")
+    if link_options is not None:
+        options["link_preview_options"] = link_options
+    elif kwargs.get("disable_web_page_preview"):
+        options["link_preview_options"] = LinkPreviewOptions(is_disabled=True)
+    unsupported = {
+        "timeout", "allow_sending_without_reply", "reply_to_message_id",
+        "disable_web_page_preview", "entities", "caption_entities",
+        "parse_mode", "reply_markup", "caption", "vanish_delay",
+        "thumbnail", "width", "height", "duration", "supports_streaming",
+        "has_spoiler", "show_caption_above_media", "cover", "start_timestamp",
+    }
+    if kwargs.get("link_preview_options") is not None or kwargs.get("disable_web_page_preview"):
+        return None
+    if any(key not in allowed and key not in unsupported and key not in ("link_preview_options",)
+           and value is not None for key, value in kwargs.items()):
+        return None
+    return options
+
+
 def _rich_html_with_keyboard(text, markup):
     """Build a Telegram rich message with inline-in-text buttons from an existing menu.
 
     Existing callback data and URL targets are preserved so current handlers keep
     working. Callers keep their normal inline keyboard as a fallback.
     """
-    parts = []
-    # Rich HTML supports the formatting tags already used by these menu messages.
-    paragraphs = [p for p in (text or "").split("\n\n") if p]
-    for paragraph in paragraphs:
-        parts.append(f"<p>{paragraph.replace(chr(10), '<br>')}</p>")
+    rich = _build_rich_input(text, markup, parse_mode="HTML")
+    return rich.html if rich else ""
 
-    keyboard = getattr(markup, "keyboard", None) or []
-    for row in keyboard:
-        buttons = []
+
+def _is_inline_keyboard_menu(markup):
+    if not isinstance(markup, InlineKeyboardMarkup):
+        return False
+    for row in getattr(markup, "keyboard", None) or []:
         for button in row:
-            label = escape(str(getattr(button, "text", "") or ""))
-            callback_data = getattr(button, "callback_data", None)
-            url = getattr(button, "url", None)
-            if callback_data is not None:
-                data = escape(str(callback_data), quote=True)
-                buttons.append(f'<tg-button type="callback_data" data="{data}">{label}</tg-button>')
-            elif url:
-                target = escape(str(url), quote=True)
-                buttons.append(f'<tg-button type="url" url="{target}">{label}</tg-button>')
-        if buttons:
-            parts.append("<tg-button-row>" + "".join(buttons) + "</tg-button-row>")
-    return "".join(parts)
+            data = str(getattr(button, "callback_data", "") or "")
+            # These screens change a Telegram media object in place as the user
+            # browses; they keep the legacy keyboard to preserve that carousel.
+            if data.startswith(("chprevprev_", "chprevnext_", "pvedprev_", "pvednext_")):
+                return False
+    return True
+
+
+_send_message_with_reactions = bot.send_message
+_send_photo_with_reactions = bot.send_photo
+_send_video_with_reactions = bot.send_video
+_reply_to_with_reactions = bot.reply_to
+_edit_message_text_original = bot.edit_message_text
+
+
+def _send_text_with_rich_buttons(chat_id, text, *args, **kwargs):
+    markup = kwargs.get("reply_markup")
+    if (InputRichMessage is None or not callable(getattr(bot, "send_rich_message", None))
+            or args or not _is_inline_keyboard_menu(markup)):
+        return _send_message_with_reactions(chat_id, text, *args, **kwargs)
+    rich = _build_rich_input(text, markup, kwargs.get("parse_mode"))
+    options = _rich_send_options(kwargs)
+    if rich is None or options is None:
+        return _send_message_with_reactions(chat_id, text, *args, **kwargs)
+    delay = kwargs.get("vanish_delay", DEFAULT_VANISH_SECONDS)
+    try:
+        msg = bot.send_rich_message(chat_id, rich, **options)
+    except Exception as exc:
+        print(f"[rich_buttons] text send failed; keeping inline keyboard: {exc}", flush=True)
+        return _send_message_with_reactions(chat_id, text, *args, **kwargs)
+    if msg and getattr(msg, "message_id", None) and delay is not None:
+        schedule_delete(chat_id, msg.message_id, delay)
+    return msg
+
+
+def _send_media_with_rich_buttons(media_method, media_kind, original, chat_id, media, *args, **kwargs):
+    markup = kwargs.get("reply_markup")
+    if (InputRichMessage is None or InputRichMessageMedia is None or args
+            or not _is_inline_keyboard_menu(markup)):
+        return original(chat_id, media, *args, **kwargs)
+    caption = kwargs.get("caption", "")
+    if kwargs.get("caption_entities") is not None:
+        return original(chat_id, media, *args, **kwargs)
+    media_options = {}
+    if media_kind == "photo":
+        for key in ("has_spoiler", "show_caption_above_media"):
+            if kwargs.get(key) is not None:
+                media_options[key] = kwargs[key]
+        media_input = InputMediaPhoto(media=media, **media_options)
+    else:
+        for key in ("thumbnail", "width", "height", "duration", "supports_streaming",
+                    "has_spoiler", "show_caption_above_media", "cover", "start_timestamp"):
+            if kwargs.get(key) is not None:
+                media_options[key] = kwargs[key]
+        media_input = InputMediaVideo(media=media, **media_options)
+    rich = _build_rich_input(
+        caption, markup, kwargs.get("parse_mode"), media=media_input, media_kind=media_kind,
+    )
+    options = _rich_send_options(kwargs)
+    if rich is None or options is None:
+        return original(chat_id, media, *args, **kwargs)
+    delay = kwargs.get("vanish_delay", DEFAULT_VANISH_SECONDS)
+    try:
+        msg = bot.send_rich_message(chat_id, rich, **options)
+    except Exception as exc:
+        print(f"[rich_buttons] {media_kind} send failed; keeping inline keyboard: {exc}", flush=True)
+        return original(chat_id, media, *args, **kwargs)
+    if msg and getattr(msg, "message_id", None) and delay is not None:
+        schedule_delete(chat_id, msg.message_id, delay)
+    return msg
+
+
+def _rich_reply_to(message, text, *args, **kwargs):
+    markup = kwargs.get("reply_markup")
+    if (InputRichMessage is None or args or not _is_inline_keyboard_menu(markup)):
+        return _reply_to_with_reactions(message, text, *args, **kwargs)
+    rich = _build_rich_input(text, markup, kwargs.get("parse_mode"))
+    options = _rich_send_options(kwargs)
+    if rich is None or options is None:
+        return _reply_to_with_reactions(message, text, *args, **kwargs)
+    options["reply_parameters"] = ReplyParameters(message_id=message.message_id)
+    delay = kwargs.get("vanish_delay", DEFAULT_VANISH_SECONDS)
+    try:
+        msg = bot.send_rich_message(message.chat.id, rich, **options)
+    except Exception as exc:
+        print(f"[rich_buttons] reply send failed; keeping inline keyboard: {exc}", flush=True)
+        return _reply_to_with_reactions(message, text, *args, **kwargs)
+    if msg and getattr(msg, "message_id", None) and delay is not None:
+        schedule_delete(msg.chat.id, msg.message_id, delay)
+    return msg
+
+
+def _edit_text_with_rich_buttons(*args, **kwargs):
+    if kwargs.get("rich_message") is not None:
+        return _edit_message_text_original(*args, **kwargs)
+    text = kwargs.get("text", args[0] if args else None)
+    chat_id = kwargs.get("chat_id", args[1] if len(args) > 1 else None)
+    message_id = kwargs.get("message_id", args[2] if len(args) > 2 else None)
+    markup = kwargs.get("reply_markup")
+    if InputRichMessage is None or not _is_inline_keyboard_menu(markup) or text is None:
+        return _edit_message_text_original(*args, **kwargs)
+    rich = _build_rich_input(text, markup, kwargs.get("parse_mode"))
+    if rich is None or kwargs.get("entities") is not None:
+        return _edit_message_text_original(*args, **kwargs)
+    options = {}
+    for key in ("business_connection_id", "timeout", "inline_message_id"):
+        if kwargs.get(key) is not None:
+            options[key] = kwargs[key]
+    if kwargs.get("link_preview_options") is not None:
+        options["link_preview_options"] = kwargs["link_preview_options"]
+    elif kwargs.get("disable_web_page_preview"):
+        options["link_preview_options"] = LinkPreviewOptions(is_disabled=True)
+    try:
+        return _edit_message_text_original(
+            chat_id=chat_id, message_id=message_id, rich_message=rich, **options,
+        )
+    except Exception as exc:
+        print(f"[rich_buttons] text edit failed; keeping inline keyboard: {exc}", flush=True)
+        return _edit_message_text_original(*args, **kwargs)
+
+
+bot.send_message = _send_text_with_rich_buttons
+bot.send_photo = lambda chat_id, photo, *args, **kwargs: _send_media_with_rich_buttons(
+    "send_photo", "photo", _send_photo_with_reactions, chat_id, photo, *args, **kwargs
+)
+bot.send_video = lambda chat_id, video, *args, **kwargs: _send_media_with_rich_buttons(
+    "send_video", "video", _send_video_with_reactions, chat_id, video, *args, **kwargs
+)
+bot.reply_to = _rich_reply_to
+bot.edit_message_text = _edit_text_with_rich_buttons
 
 
 def send_rich_menu(chat_id, text, reply_markup=None, delay=MENU_VANISH_SECONDS):
@@ -7184,7 +7452,8 @@ def bundle_reject_handler(call):
         f"⏳ This message will vanish in 5 minutes."
     )
     _update_review_message(call.message.chat.id, call.message.message_id, caption,
-                           is_photo=bool(getattr(call.message, 'photo', None)), delay=APPROVED_VANISH_SECONDS)
+                           is_photo=bool(getattr(call.message, 'photo', None)),
+                           delay=APPROVED_VANISH_SECONDS, message_obj=call.message)
 
 @bot.callback_query_handler(func=lambda call: call.data.startswith('obapp_'))
 def bundle_approve_handler(call):
@@ -7262,7 +7531,8 @@ def bundle_approve_handler(call):
         f"⏳ This message will vanish in 5 minutes."
     )
     _update_review_message(call.message.chat.id, call.message.message_id, caption,
-                           is_photo=bool(getattr(call.message, 'photo', None)), delay=APPROVED_VANISH_SECONDS)
+                           is_photo=bool(getattr(call.message, 'photo', None)),
+                           delay=APPROVED_VANISH_SECONDS, message_obj=call.message)
 @bot.callback_query_handler(func=lambda call: call.data.startswith('coutpaid_'))
 def cout_paid_handler(call):
     token = call.data.split('_', 1)[1]
@@ -7469,7 +7739,8 @@ def cout_reject_handler(call):
         f"⏳ This message will vanish in 5 minutes."
     )
     _update_review_message(call.message.chat.id, call.message.message_id, caption,
-                           is_photo=bool(getattr(call.message, 'photo', None)), delay=APPROVED_VANISH_SECONDS)
+                           is_photo=bool(getattr(call.message, 'photo', None)),
+                           delay=APPROVED_VANISH_SECONDS, message_obj=call.message)
 
 # --- APPROVAL & EXPIRY ---
 
@@ -7623,7 +7894,8 @@ def cout_approve_handler(call):
         f"⏳ This message will vanish in 5 minutes."
     )
     _update_review_message(call.message.chat.id, call.message.message_id, caption,
-                           is_photo=bool(getattr(call.message, 'photo', None)), delay=APPROVED_VANISH_SECONDS)
+                           is_photo=bool(getattr(call.message, 'photo', None)),
+                           delay=APPROVED_VANISH_SECONDS, message_obj=call.message)
 
 @bot.message_handler(commands=['stats'], func=lambda m: is_admin_user_id(m.from_user.id))
 def stats_handler(message, message_id=None):
