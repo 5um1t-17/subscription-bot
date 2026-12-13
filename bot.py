@@ -19,7 +19,12 @@ try:
 except ImportError:
     qrcode = None
 from PIL import Image, ImageDraw, ImageFont, ImageFilter
-from telebot.types import InlineKeyboardMarkup, InlineKeyboardButton, BotCommand, BotCommandScopeChat, BotCommandScopeDefault, BotCommandScopeChatAdministrators, InputFile, InputMediaPhoto, InputMediaVideo, InputMediaAudio, InputMediaDocument, InputRichMessage
+from telebot.types import InlineKeyboardMarkup, InlineKeyboardButton, BotCommand, BotCommandScopeChat, BotCommandScopeDefault, BotCommandScopeChatAdministrators, InputFile, InputMediaPhoto, InputMediaVideo, InputMediaAudio, InputMediaDocument
+try:
+    from telebot.types import InputRichMessage
+except ImportError:
+    # Keep the bot bootable on hosts that haven't refreshed dependencies yet.
+    InputRichMessage = None
 from telebot.handler_backends import BaseMiddleware, CancelUpdate
 from pymongo import ReturnDocument
 from pymongo.errors import DuplicateKeyError
@@ -1933,6 +1938,10 @@ def _rich_html_with_keyboard(text, markup):
 
 def send_rich_menu(chat_id, text, reply_markup=None, delay=MENU_VANISH_SECONDS):
     """Send a rich menu and retain its normal inline-keyboard fallback."""
+    if InputRichMessage is None or not callable(getattr(bot, "send_rich_message", None)):
+        msg = bot.send_message(chat_id, text, reply_markup=reply_markup, parse_mode="HTML")
+        schedule_delete(chat_id, msg.message_id, delay)
+        return msg
     rich = InputRichMessage(html=_rich_html_with_keyboard(text, reply_markup))
     try:
         msg = bot.send_rich_message(chat_id, rich)
@@ -1945,6 +1954,10 @@ def send_rich_menu(chat_id, text, reply_markup=None, delay=MENU_VANISH_SECONDS):
 
 def edit_rich_menu(chat_id, message_id, text, reply_markup=None, message_obj=None, delay=MENU_VANISH_SECONDS):
     """Edit a menu as a rich message, replacing media messages when required."""
+    if InputRichMessage is None or not callable(getattr(bot, "edit_message_text", None)):
+        edit_menu(chat_id, message_id, text, reply_markup=reply_markup, parse_mode="HTML",
+                  delay=delay, message_obj=message_obj)
+        return None
     rich = InputRichMessage(html=_rich_html_with_keyboard(text, reply_markup))
     if message_obj and getattr(message_obj, "photo", None):
         cancel_delete(chat_id, message_id)
