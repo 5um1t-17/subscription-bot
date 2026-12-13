@@ -1991,13 +1991,9 @@ def edit_menu(chat_id, message_id, text, reply_markup=None, parse_mode=None, del
 
 def _rich_button_style(button):
     label = str(getattr(button, "text", "") or "").lower()
-    if re.search(r"\b(delete|remove|cancel|reject|close|clear|disable|decline)\b", label):
-        return "danger"
     if re.search(r"\b(save|confirm|approve|pay|checkout|continue|join|enable|add|accept|submit|verify)\b", label):
         return "success"
-    if re.search(r"\b(back|home|view|search|refresh|browse|previous|next|details|help)\b", label):
-        return "link" if getattr(button, "callback_data", None) is not None else "primary"
-    return "primary"
+    return "link"
 
 
 def _rich_buttons_html(markup):
@@ -2017,8 +2013,9 @@ def _rich_buttons_html(markup):
                 buttons.append(f'<tg-button type="callback_data" style="{style}" data="{data}">{label}</tg-button>')
             elif url:
                 target = escape(str(url), quote=True)
-                url_style = style if style != "link" else "primary"
-                buttons.append(f'<tg-button type="url" style="{url_style}" url="{target}">{label}</tg-button>')
+                # Telegram only permits the transparent link style for callbacks,
+                # so keep URL buttons green while preserving their destination.
+                buttons.append(f'<tg-button type="url" style="success" url="{target}">{label}</tg-button>')
             else:
                 # Preserve unsupported Telegram button types by leaving the whole
                 # message on its existing inline keyboard.
