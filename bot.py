@@ -9912,7 +9912,7 @@ def cleanup_stale_fj_pending_requests():
 
 
 def _run_startup_step(name, func):
-    """Log startup progress and keep optional setup work from blocking polling forever."""
+    """Log startup progress while keeping optional setup errors visible."""
     print(f"[startup] starting {name}", flush=True)
     try:
         func()
@@ -9922,21 +9922,74 @@ def _run_startup_step(name, func):
     else:
         print(f"[startup] finished {name}", flush=True)
 
+
+def _force_join_startup_diagnostics():
+    try:
+        fj_settings = get_force_join_settings()
+        if fj_settings.get('enabled') and fj_settings.get('channels'):
+            print("[fj_startup] Force Join is enabled. Running diagnostics...", flush=True)
+            has_chat_join_handler = hasattr(bot, 'chat_join_request_handler') or hasattr(bot, 'register_chat_join_request_handler')
+            print(f"[fj_startup] chat_join_request handler support: {has_chat_join_handler}", flush=True)
+            if not has_chat_join_handler:
+                print("[fj_startup] WARNING: chat_join_request handler may not be available. Event-based tracking will not work.", flush=True)
+            for idx, ch in enumerate(fj_settings['channels'], 1):
+                chat_id = _fj_resolve_chat_id(ch.get('channel'))
+                title = ch.get('title') or ch.get('channel') or f'Channel {idx}'
+                is_private = ch.get('is_private', False)
+                print(f"[fj_startup] Channel {idx}: {title} (id={chat_id}, private={is_private})", flush=True)
+                if chat_id is None:
+                    print(f"[fj_startup]   WARNING: could not resolve chat_id for {title}", flush=True)
+                    continue
+                try:
+                    chat_obj = bot.get_chat(chat_id)
+                    print(f"[fj_startup]   get_chat OK: {getattr(chat_obj, 'title', '?')}", flush=True)
+                except Exception as e:
+                    print(f"[fj_startup]   get_chat FAILED: {e}", flush=True)
+                    continue
+                try:
+                    bot_member = bot.get_chat_member(chat_id, bot.user.id)
+                    bstatus = getattr(bot_member, 'status', None)
+                    print(f"[fj_startup]   bot membership status: {bstatus}", flush=True)
+                except Exception as e:
+                    print(f"[fj_startup]   bot get_chat_member FAILED: {e}", flush=True)
+                try:
+                    pending_count = fj_pending_requests_col.count_documents({
+                        "channel_id": int(chat_id),
+                        "active": True
+                    })
+                    print(f"[fj_startup]   pending join requests in DB: {pending_count}", flush=True)
+                except Exception as e:
+                    print(f"[fj_startup]   could not query pending requests: {e}", flush=True)
+                if is_private:
+                    print("[fj_startup]   -> Private channel. Event-based tracking via chat_join_request handler is configured.", flush=True)
+                    print("[fj_startup]   -> Ensure bot has 'Invite Users' permission to receive join request updates.", flush=True)
+            print("[fj_startup] Force Join diagnostics complete.", flush=True)
+        else:
+            print("[fj_startup] Force Join is disabled or no channels configured.", flush=True)
+    except Exception as e:
+        print(f"[fj_startup] Force Join diagnostic error: {e}", flush=True)
+
+
+def _run_background_startup_work():
+    """Run database recovery and optional Telegram setup without delaying polling."""
+    for name, func in (
+        ("database indexes", setup_indexes),
+        ("channel owner migration", adopt_existing_channel_owner),
+        ("payment counters migration", bootstrap_counters),
+        ("expired subscription migration", backfill_expired_subs),
+        ("approved payment migration", backfill_legacy_approved_payments),
+        ("pending reaction restore", resume_pending_reactions),
+        ("Telegram command menu", setup_commands),
+        ("Force Join diagnostics", _force_join_startup_diagnostics),
+    ):
+        _run_startup_step(name, func)
+
 if __name__ == '__main__':
     keep_alive()
-    _run_startup_step("database indexes", setup_indexes)
-    _run_startup_step("channel owner migration", adopt_existing_channel_owner)
-    _run_startup_step("payment counters migration", bootstrap_counters)
-    _run_startup_step("expired subscription migration", backfill_expired_subs)
-    _run_startup_step("approved payment migration", backfill_legacy_approved_payments)
-    # Recovery can be large after an outage. Run it independently so Telegram
-    # polling begins immediately instead of waiting for the whole Mongo cursor.
-    Thread(
-        target=_run_startup_step,
-        args=("pending reaction restore", resume_pending_reactions),
-        daemon=True,
-    ).start()
-    print("[startup] pending reaction restore running in background; proceeding to polling", flush=True)
+    # These maintenance jobs and diagnostics can touch large Mongo collections
+    # or make several Telegram API calls. Keep them off the polling thread.
+    Thread(target=_run_background_startup_work, daemon=True).start()
+    print("[startup] maintenance running in background; proceeding to Telegram polling", flush=True)
     scheduler = BackgroundScheduler()
     scheduler.add_job(kick_expired_users, 'interval', minutes=1)
     scheduler.add_job(send_expiry_reminders, 'interval', minutes=5)
@@ -9955,61 +10008,7 @@ if __name__ == '__main__':
     # connection before this instance starts polling — avoids a 409 Conflict.
     import time
     time.sleep(2)
-    try:
-        setup_commands()
-    except Exception as e:
-        print(f"[startup] couldn't register Telegram command menu: {e}", flush=True)
-        traceback.print_exc()
     print("Bot startup complete; entering Telegram polling loop...", flush=True)
-    
-    # --- Force Join startup diagnostics ---
-    try:
-        fj_settings = get_force_join_settings()
-        if fj_settings.get('enabled') and fj_settings.get('channels'):
-            print("[fj_startup] Force Join is enabled. Running diagnostics...")
-            has_chat_join_handler = hasattr(bot, 'chat_join_request_handler') or hasattr(bot, 'register_chat_join_request_handler')
-            print(f"[fj_startup] chat_join_request handler support: {has_chat_join_handler}")
-            if not has_chat_join_handler:
-                print("[fj_startup] WARNING: chat_join_request handler may not be available. Event-based tracking will not work.")
-            for idx, ch in enumerate(fj_settings['channels'], 1):
-                chat_id = _fj_resolve_chat_id(ch.get('channel'))
-                title = ch.get('title') or ch.get('channel') or f'Channel {idx}'
-                is_private = ch.get('is_private', False)
-                print(f"[fj_startup] Channel {idx}: {title} (id={chat_id}, private={is_private})")
-                if chat_id is None:
-                    print(f"[fj_startup]   WARNING: could not resolve chat_id for {title}")
-                    continue
-                try:
-                    chat_obj = bot.get_chat(chat_id)
-                    print(f"[fj_startup]   get_chat OK: {getattr(chat_obj, 'title', '?')}")
-                except Exception as e:
-                    print(f"[fj_startup]   get_chat FAILED: {e}")
-                    continue
-                try:
-                    bot_member = bot.get_chat_member(chat_id, bot.user.id)
-                    bstatus = getattr(bot_member, 'status', None)
-                    print(f"[fj_startup]   bot membership status: {bstatus}")
-                except Exception as e:
-                    print(f"[fj_startup]   bot get_chat_member FAILED: {e}")
-                
-                # Check MongoDB for pending requests
-                try:
-                    pending_count = fj_pending_requests_col.count_documents({
-                        "channel_id": int(chat_id),
-                        "active": True
-                    })
-                    print(f"[fj_startup]   pending join requests in DB: {pending_count}")
-                except Exception as e:
-                    print(f"[fj_startup]   could not query pending requests: {e}")
-                
-                if is_private:
-                    print(f"[fj_startup]   -> Private channel. Event-based tracking via chat_join_request handler is configured.")
-                    print(f"[fj_startup]   -> Ensure bot has 'Invite Users' permission to receive join request updates.")
-            print("[fj_startup] Force Join diagnostics complete.")
-        else:
-            print("[fj_startup] Force Join is disabled or no channels configured.")
-    except Exception as e:
-        print(f"[fj_startup] Force Join diagnostic error: {e}")
     # skip_pending=True: ignore any updates that piled up while no instance was polling
     # (e.g. during a redeploy), so old messages aren't reprocessed on restart.
     #
