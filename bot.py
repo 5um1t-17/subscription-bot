@@ -2980,7 +2980,11 @@ def build_channel_list(user_id, back_to_menu=False):
     }
     for i, ch in enumerate(channels, start=1):
         selected_mark = "✓ " if int(ch['channel_id']) in cart_channel_ids else ""
-        markup.add(InlineKeyboardButton(f"{selected_mark}{channel_button_label(ch, i, recent_channel_ids)}", callback_data=f"browse_{ch['channel_id']}"))
+        markup.add(InlineKeyboardButton(
+            f"{selected_mark}{channel_button_label(ch, i, recent_channel_ids)}",
+            callback_data=f"browse_{ch['channel_id']}",
+            style="success" if i <= 3 else None,
+        ))
 
     if not channels:
         return None, None
