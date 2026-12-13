@@ -2631,9 +2631,10 @@ def _build_plan_selection(ch_data, user_id=None):
     if contact_url:
         markup.add(InlineKeyboardButton("📞 𝘾𝙤𝙣𝙩𝙖𝙘𝙩 𝘼𝙙𝙢𝙞𝙣", url=contact_url))
     desc_part = f"<br><br><br>📝 <b>About:</b> <b><i>{escape(ch_data['description'])}</i></b>" if ch_data.get('description') else ""
-    text = (f"Yoo 👀\n\nAb yaha tak agaya hai to plan bhi lele dalle 😁"
+    text = ("<code>Yoo 👀</code>\n\n"
+            "<code>Ab yaha tak agaya hai to plan bhi lele dalle 😁</code>"
             f"<br><br><br>You're joining: <b>{escape(ch_data['name'])}</b> 👇{desc_part}"
-            "<br><br><br>Choose a plan below:")
+            "<br><br>Choose a plan below:")
     return text, markup
 
 
