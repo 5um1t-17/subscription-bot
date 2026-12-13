@@ -57,8 +57,25 @@ GROUP_ANONYMOUS_BOT_ID = 1087968824
 
 # --- RENDER KEEP-ALIVE SERVER ---
 app = Flask('')
+bot_runtime_state = {
+    "polling": "not_started",
+    "last_update_at": None,
+    "last_update_type": None,
+    "last_command": None,
+}
+bot_runtime_lock = RLock()
+
 @app.route('/')
-def home(): return "Bot is running and healthy!"
+def home():
+    with bot_runtime_lock:
+        state = dict(bot_runtime_state)
+    return (
+        "Bot web process is running. "
+        f"Telegram polling: {state['polling']}. "
+        f"Last update: {state['last_update_at'] or 'none received since startup'} "
+        f"({state['last_update_type'] or 'none'}). "
+        f"Last command: {state['last_command'] or 'none'}."
+    )
 
 def run_web():
     port = int(os.environ.get("PORT", 5000))
@@ -125,6 +142,21 @@ class AdminRequestContextMiddleware(BaseMiddleware):
 
     def pre_process(self, update, data):
         _admin_request_context.user_id = None
+        update_type = (
+            'callback_query' if hasattr(update, 'data') and hasattr(update, 'id') else
+            'edited_message' if getattr(update, 'edit_date', None) is not None else
+            'message'
+        )
+        command = None
+        update_text = getattr(update, 'text', None)
+        if isinstance(update_text, str) and update_text.startswith('/'):
+            command = update_text.split(None, 1)[0].split('@', 1)[0]
+        with bot_runtime_lock:
+            bot_runtime_state['last_update_at'] = datetime.now(timezone.utc).isoformat()
+            bot_runtime_state['last_update_type'] = update_type
+            bot_runtime_state['last_command'] = command
+        if command:
+            print(f"[updates] received command {command}", flush=True)
         user = getattr(update, 'from_user', None)
         if user and is_admin_user_id(user.id):
             _admin_request_context.user_id = user.id
@@ -9855,14 +9887,26 @@ def cleanup_stale_fj_pending_requests():
     except Exception as e:
         print(f"[fj_cleanup] error: {e}")
 
+
+def _run_startup_step(name, func):
+    """Log startup progress and keep optional setup work from blocking polling forever."""
+    print(f"[startup] starting {name}", flush=True)
+    try:
+        func()
+    except Exception as e:
+        print(f"[startup] {name} failed; continuing to Telegram polling: {e}", flush=True)
+        traceback.print_exc()
+    else:
+        print(f"[startup] finished {name}", flush=True)
+
 if __name__ == '__main__':
     keep_alive()
-    setup_indexes()
-    adopt_existing_channel_owner()
-    bootstrap_counters()
-    backfill_expired_subs()
-    backfill_legacy_approved_payments()
-    resume_pending_reactions()
+    _run_startup_step("database indexes", setup_indexes)
+    _run_startup_step("channel owner migration", adopt_existing_channel_owner)
+    _run_startup_step("payment counters migration", bootstrap_counters)
+    _run_startup_step("expired subscription migration", backfill_expired_subs)
+    _run_startup_step("approved payment migration", backfill_legacy_approved_payments)
+    _run_startup_step("pending reaction restore", resume_pending_reactions)
     scheduler = BackgroundScheduler()
     scheduler.add_job(kick_expired_users, 'interval', minutes=1)
     scheduler.add_job(send_expiry_reminders, 'interval', minutes=5)
@@ -9872,14 +9916,21 @@ if __name__ == '__main__':
     scheduler.add_job(sync_all_tracked_chats, 'interval', minutes=30)
     scheduler.add_job(cleanup_stale_fj_pending_requests, 'interval', hours=1)
     scheduler.start()
-    bot.remove_webhook()
+    try:
+        bot.remove_webhook()
+    except Exception as e:
+        print(f"[startup] couldn't remove webhook before polling: {e}", flush=True)
     # Small pause so that if a previous deploy's instance is still shutting down
     # (common on Render during a redeploy), it has time to release the getUpdates
     # connection before this instance starts polling — avoids a 409 Conflict.
     import time
     time.sleep(2)
-    setup_commands()
-    print("Bot is running...")
+    try:
+        setup_commands()
+    except Exception as e:
+        print(f"[startup] couldn't register Telegram command menu: {e}", flush=True)
+        traceback.print_exc()
+    print("Bot startup complete; entering Telegram polling loop...", flush=True)
     
     # --- Force Join startup diagnostics ---
     try:
@@ -9938,6 +9989,8 @@ if __name__ == '__main__':
     backoff = 3
     while True:
         try:
+            with bot_runtime_lock:
+                bot_runtime_state['polling'] = 'polling'
             bot.infinity_polling(
                 # Keep the HTTP read timeout above Telegram's maximum long-poll
                 # wait so a slow network response does not abort an active poll.
@@ -9952,6 +10005,8 @@ if __name__ == '__main__':
             )
             break  # infinity_polling only returns on a clean stop
         except telebot.apihelper.ApiTelegramException as e:
+            with bot_runtime_lock:
+                bot_runtime_state['polling'] = 'retrying'
             if e.error_code == 409:
                 print(f"⚠️ 409 Conflict (another poller still active) — retrying in {backoff}s...")
                 time.sleep(backoff)
@@ -9959,6 +10014,8 @@ if __name__ == '__main__':
                 continue
             raise
         except Exception as e:
+            with bot_runtime_lock:
+                bot_runtime_state['polling'] = 'retrying'
             print(f"⚠️ Polling crashed unexpectedly: {e} — retrying in {backoff}s...")
             time.sleep(backoff)
             backoff = min(backoff * 2, 60)
