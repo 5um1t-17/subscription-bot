@@ -36,6 +36,11 @@ def _clean_button_label(text):
         return text
 
     lowered = label.casefold()
+    if re.match(
+        r"^(?:\d+[dhm](?:\s+\d+[dhm])*|lifetime(?:\s+♾️)?)\s*[—-]\s*₹\s*\d+$",
+        lowered,
+    ):
+        return _to_sans_serif(label)
     if lowered == "offers":
         return "🎁 𝒪𝒻𝒻𝑒𝓇𝓈"
     if "premium groups" in lowered:
