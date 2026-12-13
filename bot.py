@@ -2619,7 +2619,10 @@ def _build_plan_selection(ch_data, user_id=None):
             for item in cart_items
         )
         selected_mark = "✓ " if already_in_cart else ""
-        markup.add(InlineKeyboardButton(f"{selected_mark}💳 {label} - ₹{p_price}", callback_data=f"cartadd_{ch_data['channel_id']}_{p_time}"))
+        markup.add(InlineKeyboardButton(
+            f"{selected_mark}{label} — ₹{p_price}",
+            callback_data=f"cartadd_{ch_data['channel_id']}_{p_time}",
+        ))
 
     markup.add(InlineKeyboardButton("⬅️ 𝗕𝗮𝗰𝗸 𝘁𝗼 𝗖𝗵𝗮𝗻𝗻𝗲𝗹𝘀", callback_data="cart_browse"))
     markup.add(InlineKeyboardButton("𝗛𝗼𝗺𝗲", callback_data="main_menu_back"))
