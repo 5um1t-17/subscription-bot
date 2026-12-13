@@ -2630,8 +2630,10 @@ def _build_plan_selection(ch_data, user_id=None):
     contact_url = contact_admin_url()
     if contact_url:
         markup.add(InlineKeyboardButton("📞 𝘾𝙤𝙣𝙩𝙖𝙘𝙩 𝘼𝙙𝙢𝙞𝙣", url=contact_url))
-    desc_part = f"\n\n📝 <b>About:</b> <b><i>{escape(ch_data['description'])}</i></b>" if ch_data.get('description') else ""
-    text = f"Yoo 👀\n\nAb yaha tak agaya hai to plan bhi lele dalle 😁\n\nYou're joining: <b>{escape(ch_data['name'])}</b> 👇{desc_part}\n\nPick your vibe below:"
+    desc_part = f"<br><br><br>📝 <b>About:</b> <b><i>{escape(ch_data['description'])}</i></b>" if ch_data.get('description') else ""
+    text = (f"Yoo 👀\n\nAb yaha tak agaya hai to plan bhi lele dalle 😁"
+            f"<br><br><br>You're joining: <b>{escape(ch_data['name'])}</b> 👇{desc_part}"
+            "<br><br><br>Choose a plan below:")
     return text, markup
 
 
@@ -3106,7 +3108,7 @@ def build_main_menu(username=None, user_id=None, first_name=None):
     else:
         display = "there"
     text = (f"<code>Welcome</code>, <b>{display}</b>.\n\n\n"
-            "<code>Choose a group or explore our offers below.</code>\n\n")
+            "<code>- Choose a group or explore our offers below.</code>\n\n")
     return text, markup
 
 def _render_main_menu(chat_id, user_id=None, message_id=None, username=None, first_name=None):
