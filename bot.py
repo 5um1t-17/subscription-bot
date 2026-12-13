@@ -364,23 +364,46 @@ def _clear_pending_reaction(chat_id, message_id):
     except Exception:
         pass
 
+def _enqueue_reaction_in_memory(chat_id, message_id):
+    """Queue an already-persisted reaction without repeating its MongoDB upsert."""
+    with _reaction_queues_lock:
+        q = reaction_queues.get(chat_id)
+        if q is None:
+            q = Queue()
+            reaction_queues[chat_id] = q
+            Thread(target=_reaction_worker_for_chat, args=(chat_id,), daemon=True).start()
+        q.put((message_id, 0))
+
 def resume_pending_reactions():
-    """Called once at startup: re-queues any reactions that were persisted but never
-    completed before the last restart, so a burst interrupted mid-way (e.g. by a
-    redeploy) picks back up instead of silently losing whatever was still queued."""
+    """Restore persisted reactions incrementally without materializing the full table."""
     try:
-        docs = list(pending_reactions_col.find({}))
+        docs = pending_reactions_col.find(
+            {}, {"chat_id": 1, "message_id": 1}
+        ).batch_size(500)
     except Exception as e:
         print(f"[auto-react] could not read pending reactions on startup: {e}")
         return
-    if not docs:
-        return
-    for doc in docs:
+    resumed = 0
+    try:
+        for doc in docs:
+            try:
+                chat_id, message_id = doc.get('chat_id'), doc.get('message_id')
+                if chat_id is None or message_id is None:
+                    continue
+                _enqueue_reaction_in_memory(chat_id, message_id)
+                resumed += 1
+                if resumed % 1000 == 0:
+                    print(f"[auto-react] restored {resumed} pending reactions", flush=True)
+            except Exception:
+                continue
+    except Exception as e:
+        print(f"[auto-react] pending reaction restore stopped after {resumed} item(s): {e}", flush=True)
+    finally:
         try:
-            queue_reaction(doc['chat_id'], doc['message_id'])
+            docs.close()
         except Exception:
             pass
-    print(f"[auto-react] resumed {len(docs)} pending reaction(s) left over from before restart")
+    print(f"[auto-react] resumed {resumed} pending reaction(s) left over from before restart", flush=True)
 
 def queue_reaction(chat_id, message_id):
     """Queue a message for an auto-reaction, starting a worker thread for this chat
@@ -9906,7 +9929,14 @@ if __name__ == '__main__':
     _run_startup_step("payment counters migration", bootstrap_counters)
     _run_startup_step("expired subscription migration", backfill_expired_subs)
     _run_startup_step("approved payment migration", backfill_legacy_approved_payments)
-    _run_startup_step("pending reaction restore", resume_pending_reactions)
+    # Recovery can be large after an outage. Run it independently so Telegram
+    # polling begins immediately instead of waiting for the whole Mongo cursor.
+    Thread(
+        target=_run_startup_step,
+        args=("pending reaction restore", resume_pending_reactions),
+        daemon=True,
+    ).start()
+    print("[startup] pending reaction restore running in background; proceeding to polling", flush=True)
     scheduler = BackgroundScheduler()
     scheduler.add_job(kick_expired_users, 'interval', minutes=1)
     scheduler.add_job(send_expiry_reminders, 'interval', minutes=5)
