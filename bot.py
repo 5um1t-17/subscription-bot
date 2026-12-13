@@ -2602,7 +2602,11 @@ def _build_plan_selection(ch_data, user_id=None):
 
     try:
         for tr in free_trials_col.find({"channel_id": ch_data['channel_id'], "enabled": True}).sort("created_at", 1):
-            markup.add(InlineKeyboardButton(f"🎁 {tr['name']} — FREE", callback_data=f"trialclaim_{tr['trial_id']}"))
+            markup.add(InlineKeyboardButton(
+                f"🎁 {tr['name']} — FREE",
+                callback_data=f"trialclaim_{tr['trial_id']}",
+                style="success",
+            ))
     except Exception:
         pass
 
@@ -3006,12 +3010,8 @@ def build_channel_list(user_id, back_to_menu=False):
     contact_url = contact_admin_url()
     if contact_url:
         markup.add(InlineKeyboardButton("📞 𝘾𝙤𝙣𝙩𝙖𝙘𝙩 𝘼𝙙𝙢𝙞𝙣", url=contact_url))
-    if back_to_menu:
-        text = (f"👋 <b>Welcome Dallo !</b> \n\nShaana banne ki Koshish mat karna 😂😂\n\nPick a channel/group you'd like to join below 👇\n\n"
-            f"💡 <b><i>Stack multiple channels in your cart and pay once — easy money 🫶🏻</i></b>")
-    else:
-        text = (f"👋 <b>Pick a channel</b> 👇\n\n"
-                f"💡 <b><i>Stack multiple channels in your cart and pay once — easy money 🫶🏻</i></b>")
+    text = ("<b>Pick a channel or group</b> 👇\n\n"
+            "<b><i>Add multiple channels to your cart and pay once.</i></b>")
     markup.add(InlineKeyboardButton("𝗛𝗼𝗺𝗲", callback_data="main_menu_back"))
     markup.add(InlineKeyboardButton("✖️ Close", callback_data="ui_close"))
     return text, markup
@@ -7266,7 +7266,9 @@ def cart_checkout_handler(call):
                f"\n\n💰 <b>Total to pay: ₹{grand_total}</b>\nUPI ID: <code>{UPI_ID}</code>\n\n"
                "<b><i>Complete the payment, then tap 'I Have Paid' and send your receipt screenshot 👇</i></b>")
     markup = InlineKeyboardMarkup()
-    markup.add(InlineKeyboardButton("✅ 𝙄 𝙃𝙖𝙫𝙚 𝙋𝙖𝙞𝙙", callback_data=f"coutpaid_{token}"))
+    markup.add(InlineKeyboardButton(
+        "✓ 𝙄 𝙃𝙖𝙫𝙚 𝙋𝙖𝙞𝙙", callback_data=f"coutpaid_{token}", style="success",
+    ))
     markup.add(InlineKeyboardButton("❌ 𝗖𝗮𝗻𝗰𝗲𝗹 𝗣𝗮𝘆𝗺𝗲𝗻𝘁", callback_data=f"coutcancel_{token}"))
     contact_url = contact_admin_url()
     if contact_url:
@@ -7397,7 +7399,9 @@ def _proceed_bundle_payment(chat_id, message_id, bundle):
                f"💰 <b>Fixed price: ₹{int(bundle['price'])}</b>\nUPI ID: <code>{UPI_ID}</code>\n\n"
                "Complete the payment, tap 'I Have Paid', then send the receipt screenshot.")
     markup = InlineKeyboardMarkup()
-    markup.add(InlineKeyboardButton("✅ 𝙄 𝙃𝙖𝙫𝙚 𝙋𝙖𝙞𝙙", callback_data=f"obpaid_{token}"))
+    markup.add(InlineKeyboardButton(
+        "✓ 𝙄 𝙃𝙖𝙫𝙚 𝙋𝙖𝙞𝙙", callback_data=f"obpaid_{token}", style="success",
+    ))
     markup.add(InlineKeyboardButton("❌ 𝗖𝗮𝗻𝗰𝗲𝗹 𝗣𝗮𝘆𝗺𝗲𝗻𝘁", callback_data=f"obcancel_{token}"))
     try:
         qr_file = _make_payment_qr(UPI_ID, int(bundle['price']))
