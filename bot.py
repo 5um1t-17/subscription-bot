@@ -19,7 +19,7 @@ try:
 except ImportError:
     qrcode = None
 from PIL import Image, ImageDraw, ImageFont, ImageFilter
-from telebot.types import InlineKeyboardMarkup, InlineKeyboardButton, BotCommand, BotCommandScopeChat, BotCommandScopeDefault, BotCommandScopeChatAdministrators, InputFile, InputMediaPhoto, InputMediaVideo, InputMediaAudio, InputMediaDocument
+from telebot.types import InlineKeyboardMarkup, InlineKeyboardButton, BotCommand, BotCommandScopeChat, BotCommandScopeDefault, BotCommandScopeChatAdministrators, InputFile, InputMediaPhoto, InputMediaVideo, InputMediaAudio, InputMediaDocument, InputRichMessage
 from telebot.handler_backends import BaseMiddleware, CancelUpdate
 from pymongo import ReturnDocument
 from pymongo.errors import DuplicateKeyError
@@ -1901,6 +1901,74 @@ def edit_menu(chat_id, message_id, text, reply_markup=None, parse_mode=None, del
             schedule_delete(chat_id, msg.message_id, delay)
 
 
+def _rich_html_with_keyboard(text, markup):
+    """Build a Telegram rich message with inline-in-text buttons from an existing menu.
+
+    Existing callback data and URL targets are preserved so current handlers keep
+    working. Callers keep their normal inline keyboard as a fallback.
+    """
+    parts = []
+    # Rich HTML supports the formatting tags already used by these menu messages.
+    paragraphs = [p for p in (text or "").split("\n\n") if p]
+    for paragraph in paragraphs:
+        parts.append(f"<p>{paragraph.replace(chr(10), '<br>')}</p>")
+
+    keyboard = getattr(markup, "keyboard", None) or []
+    for row in keyboard:
+        buttons = []
+        for button in row:
+            label = escape(str(getattr(button, "text", "") or ""))
+            callback_data = getattr(button, "callback_data", None)
+            url = getattr(button, "url", None)
+            if callback_data is not None:
+                data = escape(str(callback_data), quote=True)
+                buttons.append(f'<tg-button type="callback_data" data="{data}">{label}</tg-button>')
+            elif url:
+                target = escape(str(url), quote=True)
+                buttons.append(f'<tg-button type="url" url="{target}">{label}</tg-button>')
+        if buttons:
+            parts.append("<tg-button-row>" + "".join(buttons) + "</tg-button-row>")
+    return "".join(parts)
+
+
+def send_rich_menu(chat_id, text, reply_markup=None, delay=MENU_VANISH_SECONDS):
+    """Send a rich menu and retain its normal inline-keyboard fallback."""
+    rich = InputRichMessage(html=_rich_html_with_keyboard(text, reply_markup))
+    try:
+        msg = bot.send_rich_message(chat_id, rich)
+    except Exception as exc:
+        print(f"[rich_menu] rich send failed, using inline keyboard: {exc}")
+        msg = bot.send_message(chat_id, text, reply_markup=reply_markup, parse_mode="HTML")
+    schedule_delete(chat_id, msg.message_id, delay)
+    return msg
+
+
+def edit_rich_menu(chat_id, message_id, text, reply_markup=None, message_obj=None, delay=MENU_VANISH_SECONDS):
+    """Edit a menu as a rich message, replacing media messages when required."""
+    rich = InputRichMessage(html=_rich_html_with_keyboard(text, reply_markup))
+    if message_obj and getattr(message_obj, "photo", None):
+        cancel_delete(chat_id, message_id)
+        try:
+            bot.delete_message(chat_id, message_id)
+        except Exception:
+            pass
+        return send_rich_menu(chat_id, text, reply_markup, delay)
+    try:
+        bot.edit_message_text(chat_id=chat_id, message_id=message_id, rich_message=rich)
+        schedule_delete(chat_id, message_id, delay)
+        return message_id
+    except Exception as exc:
+        print(f"[rich_menu] rich edit failed, replacing with inline keyboard: {exc}")
+        cancel_delete(chat_id, message_id)
+        try:
+            bot.delete_message(chat_id, message_id)
+        except Exception:
+            pass
+        msg = bot.send_message(chat_id, text, reply_markup=reply_markup, parse_mode="HTML")
+        schedule_delete(chat_id, msg.message_id, delay)
+        return msg
+
+
 def edit_caption_menu(chat_id, message_id, caption, reply_markup=None, parse_mode=None, delay=MENU_VANISH_SECONDS):
     """Edit a photo message's caption in place, and reset its vanish timer."""
     bot.edit_message_caption(caption=caption, chat_id=chat_id, message_id=message_id, reply_markup=reply_markup, parse_mode=parse_mode)
@@ -2302,6 +2370,11 @@ def send_plan_selection(chat_id, ch_data, user_id=None):
     if ch_data.get('is_free'):
         return send_free_group_join(chat_id, ch_data, user_id)
     text, markup = _build_plan_selection(ch_data, user_id)
+    if not _channel_preview_media(ch_data):
+        msg = send_rich_menu(chat_id, text, markup, delay=COMMAND_VANISH_SECONDS)
+        if user_id:
+            track_msg(user_id, msg)
+        return msg
     return _send_channel_preview(chat_id, ch_data, text, markup, user_id=user_id, delay=COMMAND_VANISH_SECONDS)
 
 def edit_plan_selection(chat_id, message_id, ch_data, user_id=None):
@@ -2328,7 +2401,9 @@ def edit_plan_selection(chat_id, message_id, ch_data, user_id=None):
             if user_id:
                 track_msg(user_id, fallback)
     else:
-        edit_menu(chat_id, message_id, text, reply_markup=markup, parse_mode="HTML")
+        edited = edit_rich_menu(chat_id, message_id, text, reply_markup=markup)
+        if user_id and getattr(edited, "message_id", None):
+            track_msg(user_id, edited)
 
 # --- SHOPPING CART (multi-channel checkout) ---
 
@@ -2597,8 +2672,7 @@ def show_all_channels(chat_id, user_id, back_to_menu=False):
             schedule_delete(chat_id, reply.message_id, COMMAND_VANISH_SECONDS)
             track_msg(user_id, reply)
             return
-        reply = bot.send_message(chat_id, text, reply_markup=markup, parse_mode="HTML")
-        schedule_delete(chat_id, reply.message_id, COMMAND_VANISH_SECONDS)
+        reply = send_rich_menu(chat_id, text, reply_markup=markup, delay=COMMAND_VANISH_SECONDS)
         track_msg(user_id, reply)
     except Exception as e:
         print(f"[show_all_channels] error: {e}")
@@ -2621,7 +2695,10 @@ def edit_all_channels(chat_id, message_id, user_id, message_obj=None, back_to_me
                       reply_markup=reply_markup,
                       message_obj=message_obj)
             return
-        edit_menu(chat_id, message_id, text, reply_markup=markup, parse_mode="HTML", message_obj=message_obj)
+        edited = edit_rich_menu(chat_id, message_id, text, reply_markup=markup,
+                                message_obj=message_obj, delay=MENU_VANISH_SECONDS)
+        if getattr(edited, "message_id", None):
+            track_msg(user_id, edited)
     except Exception as e:
         print(f"[edit_all_channels] error: {e}")
         try:
@@ -3378,9 +3455,9 @@ def _render_bundle_channel_picker(chat_id, message_id, bundle_id=None):
     markup.add(InlineKeyboardButton("❌ Cancel", callback_data="oblist"))
     text = f"😍 Select channels for <b>{escape(state.get('title', 'offer'))}</b>.\nSelected: {len(selected)}"
     if message_id:
-        edit_menu(chat_id, message_id, text, reply_markup=markup, parse_mode="HTML")
+        edit_rich_menu(chat_id, message_id, text, reply_markup=markup)
     else:
-        bot.send_message(chat_id, text, reply_markup=markup, parse_mode="HTML")
+        send_rich_menu(chat_id, text, reply_markup=markup, delay=COMMAND_VANISH_SECONDS)
 
 @bot.callback_query_handler(func=lambda call: call.data.startswith('obchannels_'))
 def cb_bundle_channels(call):
