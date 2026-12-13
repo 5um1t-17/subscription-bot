@@ -3105,7 +3105,7 @@ def build_main_menu(username=None, user_id=None, first_name=None):
         display = f'<a href="tg://user?id={user_id}">User</a>'
     else:
         display = "there"
-    text = (f"<code>Welcome</code>, <b>{display}</b>.\n\n"
+    text = (f"<code>Welcome</code>, <b>{display}</b>.\n\n\n"
             "<code>Choose a group or explore our offers below.</code>\n\n")
     return text, markup
 
