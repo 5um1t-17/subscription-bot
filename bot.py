@@ -1991,6 +1991,11 @@ def edit_menu(chat_id, message_id, text, reply_markup=None, parse_mode=None, del
 
 def _rich_button_style(button):
     label = str(getattr(button, "text", "") or "").lower()
+    callback_data = str(getattr(button, "callback_data", "") or "")
+    if callback_data in ("main_menu_back", "admin_home"):
+        return "primary"
+    if callback_data in ("main_channels", "main_obundles", "main_offers", "main_free_groups"):
+        return "success"
     if re.search(r"\b(save|confirm|approve|pay|checkout|continue|join|enable|add|accept|submit|verify)\b", label):
         return "success"
     return "link"
