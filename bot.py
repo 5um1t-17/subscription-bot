@@ -3102,8 +3102,8 @@ def build_main_menu(username=None, user_id=None, first_name=None):
         display = f'<a href="tg://user?id={user_id}">User</a>'
     else:
         display = "there"
-    text = (f"Hello, <b>{display}</b>.\n\n"
-            "Browse the available channels and subscription plans below.\n\n")
+    text = (f"<code>Welcome</code>, <b>{display}</b>.\n\n"
+            "<code>Choose a group or explore our offers below.</code>\n\n")
     return text, markup
 
 def _render_main_menu(chat_id, user_id=None, message_id=None, username=None, first_name=None):
