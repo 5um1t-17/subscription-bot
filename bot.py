@@ -5411,14 +5411,18 @@ def _process_trial_claim(call, raw_trial_id):
         f"😍 Channel: {escape_markdown(ch_name)}\n"
         f"⏱ Duration: {format_label(trial['duration_minutes'])}\n"
         f"⌛ Expires: {expiry_dt.strftime('%Y-%m-%d %H:%M')}\n\n"
-        f"🔗 Your invite link (single use):\n{link_str}\n\n"
-        f"⚠️ This link works only once and expires at the trial end."
+        f"Tap below to join. Your invite is single-use and expires with the trial."
+    )
+    join_markup = InlineKeyboardMarkup().add(
+        InlineKeyboardButton("🔗 Join Now", url=link_str)
     )
     try:
-        inv_msg = bot.send_message(call.message.chat.id, text, parse_mode="HTML", vanish_delay=None)
+        inv_msg = bot.send_message(call.message.chat.id, text, reply_markup=join_markup,
+                                   parse_mode="HTML", vanish_delay=None)
     except Exception:
         try:
-            inv_msg = bot.send_message(call.message.chat.id, text, vanish_delay=None)
+            inv_msg = bot.send_message(call.message.chat.id, text, reply_markup=join_markup,
+                                       vanish_delay=None)
         except Exception:
             pass
 
@@ -7485,6 +7489,7 @@ def bundle_approve_handler(call):
         bot.answer_callback_query(call.id, "Already processed or expired."); return
     bot.answer_callback_query(call.id, "Approving offer...")
     user_id = int(doc['user_id']); result_lines = []; errors = []
+    join_markup = InlineKeyboardMarkup(row_width=1)
     duration = doc.get('duration_minutes')
     for item in doc.get('items', []):
         ch_id = int(item['channel_id']); name = item.get('name', str(ch_id))
@@ -7498,13 +7503,15 @@ def bundle_approve_handler(call):
                 users_col.update_one({'user_id': user_id, 'channel_id': ch_id}, {'$set': {
                     'expiry': None, 'lifetime': True, 'subscription_type': 'bundle',
                     'bundle_id': doc['bundle_id'], 'reminded_24h': True, 'reminded_1h': True, 'reminded_7d': True}}, upsert=True)
-                result_lines.append(f"• {escape_markdown(name)} — Lifetime\nJoin Link: {link.invite_link}")
+                result_lines.append(f"• {escape_markdown(name)} — Lifetime")
             else:
                 expiry = datetime.now() + timedelta(minutes=int(duration)); link = bot.create_chat_invite_link(ch_id, member_limit=1, expire_date=int(expiry.timestamp()))
                 users_col.update_one({'user_id': user_id, 'channel_id': ch_id}, {'$set': {
                     'expiry': expiry.timestamp(), 'lifetime': False, 'subscription_type': 'bundle',
                     'bundle_id': doc['bundle_id'], 'reminded_24h': False, 'reminded_1h': False, 'reminded_7d': False}}, upsert=True)
-                result_lines.append(f"• {escape_markdown(name)} — {format_label(duration)}\nJoin Link: {link.invite_link}")
+                result_lines.append(f"• {escape_markdown(name)} — {format_label(duration)}")
+            join_label = "🔗 Join Now" if len(doc.get('items', [])) == 1 else f"🔗 Join {str(name)[:48]}"
+            join_markup.add(InlineKeyboardButton(join_label, url=link.invite_link))
         except Exception as e:
             errors.append(f"• {escape_markdown(name)}: {e}")
     payments_col.insert_one({'user_id': user_id, 'channel_id': None, 'minutes': duration,
@@ -7535,7 +7542,11 @@ def bundle_approve_handler(call):
     pending_offer_bundle_checkouts_col.delete_one({'_id': ObjectId(token)})
     _clear_pending_review_messages(token, current_admin_msg_id=call.message.message_id)
     if result_lines:
-        bot.send_message(user_id, "🥳 *Offer Payment Approved!*\n\n" + "\n\n".join(result_lines), parse_mode='Markdown', vanish_delay=None)
+        bot.send_message(
+            user_id,
+            "🥳 *Offer Payment Approved!*\n\n" + "\n\n".join(result_lines) + "\n\nTap below to join:",
+            reply_markup=join_markup, parse_mode='Markdown', vanish_delay=None,
+        )
     if errors:
         bot.send_message(user_id, "⚠️ Some offer channels could not be activated:\n" + '\n'.join(errors))
 
@@ -7781,6 +7792,7 @@ def cout_approve_handler(call):
     u_id = doc['user_id']
     result_lines = []
     error_lines = []
+    join_markup = InlineKeyboardMarkup(row_width=1)
 
     # Approve each channel independently so one failing channel (e.g. the bot lost admin
     # rights there) never aborts the whole checkout and leaves it stuck in between.
@@ -7805,7 +7817,7 @@ def cout_approve_handler(call):
                     {"$set": {"expiry": None, "lifetime": True, "reminded_24h": True, "reminded_1h": True, "reminded_7d": True}},
                     upsert=True
                 )
-                result_lines.append(f"• {escape_markdown(name)} — Lifetime ♾️\nJoin Link: {link.invite_link}")
+                result_lines.append(f"• {escape_markdown(name)} — Lifetime ♾️")
             else:
                 mins = int(t)
                 expiry_datetime = datetime.now() + timedelta(minutes=mins)
@@ -7816,7 +7828,10 @@ def cout_approve_handler(call):
                     {"$set": {"expiry": expiry_datetime.timestamp(), "lifetime": False, "reminded_24h": False, "reminded_1h": False, "reminded_7d": False}},
                     upsert=True
                 )
-                result_lines.append(f"• {escape_markdown(name)} — {format_label(t)}\nJoin Link: {link.invite_link}")
+                result_lines.append(f"• {escape_markdown(name)} — {format_label(t)}")
+
+            join_label = "🔗 Join Now" if len(doc.get('items', [])) == 1 else f"🔗 Join {str(name)[:48]}"
+            join_markup.add(InlineKeyboardButton(join_label, url=link.invite_link))
 
             # Log the sale for /stats (itemized, prunable via /cleanup)
             payments_col.insert_one({
@@ -7877,13 +7892,14 @@ def cout_approve_handler(call):
         try:
             bot.send_message(u_id,
                 "🥳 *Payment Approved!*\n\n" + "\n\n".join(result_lines) +
-                "\n\n⚠️ Note: Each link/access expires per its own plan (unless marked Lifetime).\n\nEnjoyyy!!!",
-                parse_mode="Markdown", vanish_delay=None)
+                "\n\n⚠️ Access expires according to each plan (unless marked Lifetime).\n\nTap below to join:",
+                reply_markup=join_markup, parse_mode="Markdown", vanish_delay=None)
         except Exception:
             try:
                 bot.send_message(u_id,
                     "🥳 Payment Approved!\n\n" + "\n\n".join(result_lines) +
-                    "\n\nNote: Each link/access expires per its own plan (unless marked Lifetime).", vanish_delay=None)
+                    "\n\nAccess expires according to each plan (unless marked Lifetime).\n\nTap below to join:",
+                    reply_markup=join_markup, vanish_delay=None)
             except Exception:
                 pass
 
