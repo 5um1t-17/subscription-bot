@@ -1996,7 +1996,7 @@ def _rich_button_style(button):
         return "primary"
     if callback_data in ("main_channels", "main_obundles", "main_offers", "main_free_groups"):
         return "success"
-    if callback_data.startswith("browse_") and re.match(r"^\s*(?:✓\s*)?[1-3]\.\s", label):
+    if callback_data.startswith(("browse_", "manage_")) and re.match(r"^\s*(?:✓\s*)?[1-3]\.\s", label):
         return "success"
     if re.search(r"\b(save|confirm|approve|pay|checkout|continue|join|enable|add|accept|submit|verify)\b", label):
         return "success"
