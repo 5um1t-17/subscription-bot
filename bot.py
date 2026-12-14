@@ -61,10 +61,26 @@ from main.ui import (
     set_button_style_overrides, set_global_button_style,
 )
 
+def _normalize_button_style_overrides(overrides):
+    normalized = dict(overrides or {})
+    if "dismiss" not in normalized:
+        normalized["dismiss"] = normalized.get("close", normalized.get("cancel"))
+    normalized.pop("close", None)
+    normalized.pop("cancel", None)
+    if normalized.get("dismiss") == "default":
+        normalized["dismiss"] = "link"
+    return {key: value for key, value in normalized.items() if value}
+
 try:
     _saved_global_button_style = settings_col.find_one({"_id": "global_button_style"}) or {}
     set_global_button_style(_saved_global_button_style.get("style", "auto"))
-    set_button_style_overrides(_saved_global_button_style.get("overrides", {}))
+    _saved_button_overrides = _normalize_button_style_overrides(_saved_global_button_style.get("overrides", {}))
+    set_button_style_overrides(_saved_button_overrides)
+    if _saved_button_overrides != (_saved_global_button_style.get("overrides") or {}):
+        settings_col.update_one(
+            {"_id": "global_button_style"},
+            {"$set": {"overrides": _saved_button_overrides}},
+        )
 except Exception:
     set_global_button_style("auto")
     set_button_style_overrides({})
@@ -3021,11 +3037,11 @@ def channel_list_button(label, ch, callback_data, position=None, highlight_top_t
         native_style, rich_style = None, "link"
     elif configured_style in ("success", "primary", "danger"):
         native_style = rich_style = configured_style
-    elif category_style == "default":
+    elif category_style in ("default", "link"):
         native_style, rich_style = None, "link"
     elif category_style in ("success", "primary", "danger"):
         native_style = rich_style = category_style
-    elif global_style == "default":
+    elif global_style in ("default", "link"):
         native_style, rich_style = None, "link"
     elif global_style in ("success", "primary", "danger"):
         native_style = rich_style = global_style
@@ -4808,10 +4824,10 @@ def admin_menu_action(call):
 
 GLOBAL_BUTTON_STYLE_OPTIONS = (
     ("auto", "Automatic"),
-    ("success", "Green"),
-    ("primary", "Blue"),
-    ("danger", "Red"),
-    ("default", "Transparent"),
+    ("success", "Green / Success"),
+    ("primary", "Blue / Primary"),
+    ("danger", "Red / Danger"),
+    ("link", "Transparent / Link"),
 )
 BUTTON_STYLE_CATEGORIES = (
     ("premium_groups", "Premium Groups button"),
@@ -4827,19 +4843,20 @@ BUTTON_STYLE_CATEGORIES = (
     ("contact", "Contact buttons"),
     ("home", "Home buttons"),
     ("back", "Back buttons"),
-    ("close", "Close buttons"),
-    ("cancel", "Cancel buttons"),
+    ("dismiss", "Close and Cancel buttons"),
     ("admin", "Other Admin Panel buttons"),
     ("other", "All other buttons"),
 )
 
 def _button_style_label(style, fallback="Follow global"):
+    if style == "default":
+        style = "link"
     return dict(GLOBAL_BUTTON_STYLE_OPTIONS).get(style, fallback)
 
 def show_global_button_style_menu(chat_id, message_id):
     saved = settings_col.find_one({"_id": "global_button_style"}) or {}
     global_style = saved.get("style", "auto")
-    overrides = saved.get("overrides", {})
+    overrides = _normalize_button_style_overrides(saved.get("overrides", {}))
     markup = InlineKeyboardMarkup()
     markup.add(InlineKeyboardButton(
         f"Default for all buttons: {_button_style_label(global_style, 'Automatic')}",
@@ -4857,7 +4874,7 @@ def show_global_button_style_menu(chat_id, message_id):
         message_id,
         "<b>Button styling</b>\n\n"
         "Set a default style, then choose separate styles for button groups. "
-        "This covers users and Admin Panel actions, including Close and Cancel. "
+        "This covers users and Admin Panel actions. Close and Cancel always share one style. "
         "Individual channel styles take priority for that channel.",
         reply_markup=markup,
         parse_mode="HTML",
@@ -4910,13 +4927,14 @@ def cb_set_global_button_style(call):
         bot.answer_callback_query(call.id, "Invalid button style.")
         return
     saved = settings_col.find_one({"_id": "global_button_style"}) or {}
+    saved_overrides = _normalize_button_style_overrides(saved.get("overrides", {}))
     settings_col.update_one(
         {"_id": "global_button_style"},
-        {"$set": {"style": style, "overrides": saved.get("overrides", {})}},
+        {"$set": {"style": style, "overrides": saved_overrides}},
         upsert=True,
     )
     set_global_button_style(style)
-    set_button_style_overrides(saved.get("overrides", {}))
+    set_button_style_overrides(saved_overrides)
     bot.answer_callback_query(call.id, "Default button style saved.")
     show_global_button_style_menu(call.message.chat.id, call.message.message_id)
 
@@ -4930,7 +4948,7 @@ def cb_open_button_category_style(call):
         bot.answer_callback_query(call.id, "Unknown button group.")
         return
     saved = settings_col.find_one({"_id": "global_button_style"}) or {}
-    current = (saved.get("overrides") or {}).get(category, "auto")
+    current = _normalize_button_style_overrides(saved.get("overrides", {})).get(category, "auto")
     bot.answer_callback_query(call.id)
     _show_button_style_choices(
         call.message.chat.id, call.message.message_id, category_labels[category],
@@ -4949,7 +4967,7 @@ def cb_set_button_category_style(call):
         bot.answer_callback_query(call.id, "Invalid button style.")
         return
     saved = settings_col.find_one({"_id": "global_button_style"}) or {}
-    overrides = dict(saved.get("overrides") or {})
+    overrides = _normalize_button_style_overrides(saved.get("overrides", {}))
     if style == "auto":
         overrides.pop(category, None)
     else:

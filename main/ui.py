@@ -12,7 +12,9 @@ _BUTTON_STYLE_OVERRIDES = {}
 def set_global_button_style(style):
     """Set the style override applied to every newly-created bot button."""
     global _GLOBAL_BUTTON_STYLE
-    if style in ("auto", "success", "primary", "danger", "default"):
+    if style == "default":
+        style = "link"
+    if style in ("auto", "success", "primary", "danger", "link"):
         _GLOBAL_BUTTON_STYLE = style
 
 
@@ -22,11 +24,18 @@ def get_global_button_style():
 
 def set_button_style_overrides(overrides):
     global _BUTTON_STYLE_OVERRIDES
-    valid = {"success", "primary", "danger", "default"}
-    _BUTTON_STYLE_OVERRIDES = {
-        key: value for key, value in (overrides or {}).items()
-        if isinstance(key, str) and value in valid
-    }
+    valid = {"success", "primary", "danger", "link"}
+    normalized = {}
+    for key, value in (overrides or {}).items():
+        if value == "default":
+            value = "link"
+        if isinstance(key, str) and value in valid:
+            normalized[key] = value
+    if "dismiss" not in normalized:
+        normalized["dismiss"] = normalized.get("close", normalized.get("cancel"))
+    normalized.pop("close", None)
+    normalized.pop("cancel", None)
+    _BUTTON_STYLE_OVERRIDES = {key: value for key, value in normalized.items() if value}
 
 
 def get_button_style_override(category):
@@ -57,15 +66,12 @@ def _button_style_category(text, callback_data=None):
         return "paid"
     if callback in ("main_menu_back", "admin_home"):
         return "home"
-    if callback == "ui_close":
-        return "close"
+    if callback == "ui_close" or "close" in callback:
+        return "dismiss"
     if "cancel" in callback or "reject" in callback:
-        return "cancel"
+        return "dismiss"
     if callback.startswith(("back",)) or callback == "cart_browse":
         return "back"
-    if callback.startswith("admin_"):
-        return "admin"
-
     normalized = unicodedata.normalize("NFKC", str(text or "")).casefold()
     if "view cart" in normalized or normalized.strip() == "cart":
         return "cart"
@@ -85,16 +91,16 @@ def _button_style_category(text, callback_data=None):
         return "checkout"
     if "join" in normalized:
         return "join"
-    if "close" in normalized:
-        return "close"
-    if "cancel" in normalized or "reject" in normalized:
-        return "cancel"
+    if "close" in normalized or "cancel" in normalized or "reject" in normalized:
+        return "dismiss"
     if "home" in normalized:
         return "home"
     if "back" in normalized or "previous" in normalized:
         return "back"
     if "channel" in normalized or "group" in normalized:
         return "channel"
+    if callback.startswith("admin_"):
+        return "admin"
     if callback or text:
         return "admin" if callback.startswith("admin_") else "other"
     return "other"
@@ -227,7 +233,7 @@ def InlineKeyboardButton(text=None, *args, **kwargs):
     category = _button_style_category(source_text, kwargs.get("callback_data"))
     selected_style = _BUTTON_STYLE_OVERRIDES.get(category, _GLOBAL_BUTTON_STYLE)
     rich_style = None
-    if selected_style == "default":
+    if selected_style in ("default", "link"):
         kwargs["style"] = None
         rich_style = "link"
     elif selected_style in ("success", "primary", "danger"):
