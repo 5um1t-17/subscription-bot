@@ -129,6 +129,11 @@ def _to_sans_serif(text):
 
 def InlineKeyboardButton(text=None, *args, **kwargs):
     """Build a Telegram button with consistent regular sans-serif lettering."""
+    source_text = kwargs.get("text") if text is None else text
+    if isinstance(source_text, str):
+        normalized_text = unicodedata.normalize("NFKC", source_text).casefold()
+        if re.search(r"\b(cancel|close)\b", normalized_text):
+            kwargs["style"] = "success"
     if text is None and "text" in kwargs:
         kwargs["text"] = _clean_button_label(kwargs["text"])
     else:
