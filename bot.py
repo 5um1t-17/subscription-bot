@@ -1992,6 +1992,9 @@ def edit_menu(chat_id, message_id, text, reply_markup=None, parse_mode=None, del
 def _rich_button_style(button):
     label = str(getattr(button, "text", "") or "").lower()
     callback_data = str(getattr(button, "callback_data", "") or "")
+    forced_style = getattr(button, "_rich_style_override", None)
+    if forced_style in ("danger", "success", "primary", "link"):
+        return forced_style
     explicit_style = getattr(button, "style", None)
     if explicit_style in ("danger", "success", "primary", "link"):
         return explicit_style
@@ -2991,6 +2994,24 @@ def channel_button_label(ch, position, recent_channel_ids=None):
     tags = channel_status_tags(ch, recent_channel_ids)
     return f"{position_label}   {tags}" if tags else position_label
 
+def channel_list_button(label, ch, callback_data, position=None, highlight_top_three=False):
+    """Build a channel button using its admin-selected color, if present."""
+    configured_style = ch.get("button_style")
+    if configured_style == "default":
+        native_style, rich_style = None, "link"
+    elif configured_style in ("success", "primary", "danger"):
+        native_style = rich_style = configured_style
+    elif highlight_top_three and position in RANK_BADGES:
+        native_style = rich_style = "success"
+    else:
+        native_style = rich_style = None
+
+    button = InlineKeyboardButton(label, callback_data=callback_data, style=native_style)
+    button.style = native_style
+    if rich_style:
+        button._rich_style_override = rich_style
+    return button
+
 def build_channel_list(user_id, back_to_menu=False):
     """Builds the (text, markup) for browsing all channels, with a cart button if the
     user already has items waiting. Returns (None, None) if no channels exist.
@@ -3007,10 +3028,12 @@ def build_channel_list(user_id, back_to_menu=False):
     }
     for i, ch in enumerate(channels, start=1):
         selected_mark = "✓ " if int(ch['channel_id']) in cart_channel_ids else ""
-        markup.add(InlineKeyboardButton(
+        markup.add(channel_list_button(
             f"{selected_mark}{channel_button_label(ch, i, recent_channel_ids)}",
-            callback_data=f"browse_{ch['channel_id']}",
-            style="success" if i <= 3 else None,
+            ch,
+            f"browse_{ch['channel_id']}",
+            position=i,
+            highlight_top_three=True,
         ))
 
     if not channels:
@@ -3209,7 +3232,12 @@ def build_free_group_list(user_id):
     recent_channel_ids = recently_added_channel_ids(ADMIN_ID)
     markup = InlineKeyboardMarkup()
     for i, ch in enumerate(channels, start=1):
-        markup.add(InlineKeyboardButton(channel_button_label(ch, i, recent_channel_ids), callback_data=f"freebrowse_{ch['channel_id']}"))
+        markup.add(channel_list_button(
+            channel_button_label(ch, i, recent_channel_ids),
+            ch,
+            f"freebrowse_{ch['channel_id']}",
+            position=i,
+        ))
     if not channels:
         return None, None
     markup.add(InlineKeyboardButton("🆓 𝙁𝙧𝙚𝙚 𝙂𝙧𝙤𝙪𝙥𝙨", callback_data="main_free_groups"))
@@ -3997,7 +4025,10 @@ def render_search_results(chat_id, message_id, user_id, keyword, page=0, message
     for ch in page_items:
         real_pos = position_map.get(ch['channel_id'])
         label = channel_button_label(ch, real_pos, recent_channel_ids) if real_pos else ch['name']
-        markup.add(InlineKeyboardButton(label, callback_data=f"browse_{ch['channel_id']}"))
+        markup.add(channel_list_button(
+            label, ch, f"browse_{ch['channel_id']}", position=real_pos,
+            highlight_top_three=True,
+        ))
 
     nav = []
     if page > 0:
@@ -6390,6 +6421,37 @@ def save_channel_description(message, ch_id):
 
 # --- ADMIN: MANAGE A SPECIFIC CHANNEL ---
 
+CHANNEL_BUTTON_STYLE_OPTIONS = (
+    ("auto", "Automatic"),
+    ("success", "Green"),
+    ("primary", "Blue"),
+    ("danger", "Red"),
+    ("default", "Transparent"),
+)
+
+def _channel_button_style_name(ch_data):
+    current = ch_data.get("button_style", "auto")
+    return dict(CHANNEL_BUTTON_STYLE_OPTIONS).get(current, "Automatic")
+
+def _render_channel_button_style_menu(chat_id, message_id, ch_data):
+    ch_id = int(ch_data["channel_id"])
+    markup = InlineKeyboardMarkup()
+    for value, label in CHANNEL_BUTTON_STYLE_OPTIONS:
+        style = value if value in ("success", "primary", "danger") else None
+        markup.add(InlineKeyboardButton(
+            label, callback_data=f"setchstyle_{ch_id}_{value}", style=style,
+        ))
+    markup.add(InlineKeyboardButton("⬅️ Back to Channel Settings", callback_data=f"manage_{ch_id}"))
+    edit_menu(
+        chat_id,
+        message_id,
+        f"Button color for <b>{escape(ch_data.get('name') or 'channel')}</b>\n\n"
+        f"Current: <b>{escape(_channel_button_style_name(ch_data))}</b>\n\n"
+        "Choose how this channel appears in user lists.",
+        reply_markup=markup,
+        parse_mode="HTML",
+    )
+
 @bot.callback_query_handler(func=lambda call: call.data.startswith('manage_'))
 def manage_ch(call):
     ch_id = int(call.data.split('_')[1])
@@ -6408,6 +6470,7 @@ def manage_ch(call):
     tag_status = ", ".join(custom_tags) if custom_tags else "None set"
     markup.add(InlineKeyboardButton("🏷️ Edit Tags", callback_data=f"edittags_{ch_id}"))
     markup.add(InlineKeyboardButton("🆕 Mark this group NEW", callback_data=f"setnewtag_{ch_id}"))
+    markup.add(InlineKeyboardButton("🎨 Button Style", callback_data=f"channelstyle_{ch_id}"))
     markup.add(InlineKeyboardButton("✏️ Edit Plans", callback_data=f"editplans_{ch_id}"))
     markup.add(InlineKeyboardButton("🎁 Free Trials", callback_data=f"trials_{ch_id}"))
     markup.add(InlineKeyboardButton("📝 Edit About/Description", callback_data=f"editdesc_{ch_id}"))
@@ -6435,6 +6498,7 @@ def manage_ch(call):
     position_status = f"{RANK_BADGES.get(position, '')} #{position}".strip() if position else "Unset"
     pause_status = "⏸ Paused (waitlist open)" if ch_data.get('paused') else "▶️ Active"
     free_status = "🆓 Free Group" if is_free else "💎 Premium"
+    button_style_status = _channel_button_style_name(ch_data)
     expiry_minutes = ch_data.get('free_expiry_minutes') or 0
     expiry_status = f"{format_label(expiry_minutes)}" if expiry_minutes else "Not set"
     try:
@@ -6449,12 +6513,56 @@ def manage_ch(call):
         f"🆕 NEW tag: {'Yes' if new_tag_is_here else 'No'}\n\n"
         f"💰 Current Plans:\n{format_plans_text(ch_data)}\n\n"
         f"🔀 Position: {position_status}\n\n"
+        f"🎨 Button style: {button_style_status}\n\n"
         f"⏯ Status: {pause_status}\n"
         f"🏷 Type: {free_status}\n"
         f"⏱ Free Expiry: {expiry_status}\n"
         f"👥 On waitlist: {waitlist_count}\n\n"
         f"🖼 {ss_status}",
         reply_markup=markup, parse_mode="Markdown")
+
+@bot.callback_query_handler(func=lambda call: call.data.startswith('channelstyle_'))
+def cb_channel_button_style(call):
+    if not _require_admin(call):
+        return
+    try:
+        ch_id = int(call.data.split('_', 1)[1])
+    except (TypeError, ValueError):
+        bot.answer_callback_query(call.id, "Invalid channel.")
+        return
+    ch_data = channels_col.find_one({"channel_id": ch_id})
+    if not ch_data:
+        bot.answer_callback_query(call.id, "Channel not found.")
+        return
+    bot.answer_callback_query(call.id)
+    _render_channel_button_style_menu(call.message.chat.id, call.message.message_id, ch_data)
+
+@bot.callback_query_handler(func=lambda call: call.data.startswith('setchstyle_'))
+def cb_set_channel_button_style(call):
+    if not _require_admin(call):
+        return
+    try:
+        _, ch_id_text, style = call.data.split('_', 2)
+        ch_id = int(ch_id_text)
+    except (TypeError, ValueError):
+        bot.answer_callback_query(call.id, "Invalid button style.")
+        return
+    valid_styles = {value for value, _ in CHANNEL_BUTTON_STYLE_OPTIONS}
+    if style not in valid_styles:
+        bot.answer_callback_query(call.id, "Invalid button style.")
+        return
+    ch_data = channels_col.find_one({"channel_id": ch_id})
+    if not ch_data:
+        bot.answer_callback_query(call.id, "Channel not found.")
+        return
+    if style == "auto":
+        channels_col.update_one({"channel_id": ch_id}, {"$unset": {"button_style": ""}})
+        ch_data.pop("button_style", None)
+    else:
+        channels_col.update_one({"channel_id": ch_id}, {"$set": {"button_style": style}})
+        ch_data["button_style"] = style
+    bot.answer_callback_query(call.id, "Button style saved.")
+    _render_channel_button_style_menu(call.message.chat.id, call.message.message_id, ch_data)
 
 @bot.callback_query_handler(func=lambda call: call.data.startswith('setnewtag_'))
 def set_channel_new_tag(call):
