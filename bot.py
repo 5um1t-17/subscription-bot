@@ -3023,9 +3023,15 @@ def build_channel_list(user_id, back_to_menu=False):
         total = cart_total(items)
         discount, grand_total = bundle_discount(items)
         if discount:
-            markup.add(InlineKeyboardButton(f"🛒 𝙑𝙞𝙚𝙬 𝘾𝙖𝙧𝙩 ({len(items)}) — ₹{grand_total}", callback_data="cart_view"))
+            markup.add(InlineKeyboardButton(
+                f"🛒 𝙑𝙞𝙚𝙬 𝘾𝙖𝙧𝙩 ({len(items)}) — ₹{grand_total}",
+                callback_data="cart_view", style="success",
+            ))
         else:
-            markup.add(InlineKeyboardButton(f"🛒 𝙑𝙞𝙚𝙬 𝘾𝙖𝙧𝙩 ({len(items)}) — ₹{total}", callback_data="cart_view"))
+            markup.add(InlineKeyboardButton(
+                f"🛒 𝙑𝙞𝙚𝙬 𝘾𝙖𝙧𝙩 ({len(items)}) — ₹{total}",
+                callback_data="cart_view", style="success",
+            ))
 
     contact_url = contact_admin_url()
     if contact_url:
@@ -9900,7 +9906,7 @@ def send_abandoned_cart_nudges():
                     "Tap below to review your cart and complete your purchase."
                 )
                 markup = InlineKeyboardMarkup().add(
-                    InlineKeyboardButton("🛒 𝙑𝙞𝙚𝙬 𝘾𝙖𝙧𝙩", callback_data="cart_view")
+                    InlineKeyboardButton("🛒 𝙑𝙞𝙚𝙬 𝘾𝙖𝙧𝙩", callback_data="cart_view", style="success")
                 )
                 try:
                     bot.send_message(doc['user_id'], text, reply_markup=markup, vanish_delay=None)
