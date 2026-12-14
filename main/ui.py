@@ -63,6 +63,8 @@ def _clean_button_label(text):
         icon = "💬"
     elif "home" in lowered:
         icon = "🏠"
+    elif "have paid" in lowered:
+        icon = "✓"
     elif "close" in lowered or "cancel" in lowered or "reject" in lowered:
         icon = "✖️"
     elif "back" in lowered or "previous" in lowered or lowered.startswith("prev"):
