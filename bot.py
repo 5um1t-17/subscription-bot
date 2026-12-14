@@ -56,13 +56,18 @@ from main.config import (
     MONGO_URI, UPI_ID, _admin_request_context, contact_admin_url,
     current_admin_id, is_admin_user_id,
 )
-from main.ui import InlineKeyboardButton, get_global_button_style, set_global_button_style
+from main.ui import (
+    InlineKeyboardButton, get_button_style_override, get_global_button_style,
+    set_button_style_overrides, set_global_button_style,
+)
 
 try:
     _saved_global_button_style = settings_col.find_one({"_id": "global_button_style"}) or {}
     set_global_button_style(_saved_global_button_style.get("style", "auto"))
+    set_button_style_overrides(_saved_global_button_style.get("overrides", {}))
 except Exception:
     set_global_button_style("auto")
+    set_button_style_overrides({})
 
 # Telegram's built-in identity when a group admin posts with "Remain anonymous" on.
 GROUP_ANONYMOUS_BOT_ID = 1087968824
@@ -2032,9 +2037,16 @@ def _rich_buttons_html(markup):
                 buttons.append(f'<tg-button type="callback_data" style="{style}" data="{data}">{label}</tg-button>')
             elif url:
                 target = escape(str(url), quote=True)
-                # Telegram only permits the transparent link style for callbacks,
-                # so keep URL buttons green while preserving their destination.
-                buttons.append(f'<tg-button type="url" style="success" url="{target}">{label}</tg-button>')
+                forced_style = getattr(button, "_rich_style_override", None)
+                style = _rich_button_style(button)
+                if style == "link":
+                    # `link` is callback-only. Omit styling for an explicitly
+                    # transparent URL button; otherwise retain Contact Admin's
+                    # existing green automatic style.
+                    style_attr = "" if forced_style == "link" else ' style="success"'
+                else:
+                    style_attr = f' style="{style}"'
+                buttons.append(f'<tg-button type="url"{style_attr} url="{target}">{label}</tg-button>')
             else:
                 # Preserve unsupported Telegram button types by leaving the whole
                 # message on its existing inline keyboard.
@@ -3004,14 +3016,19 @@ def channel_list_button(label, ch, callback_data, position=None, highlight_top_t
     """Build a channel button using its admin-selected color, if present."""
     global_style = get_global_button_style()
     configured_style = ch.get("button_style")
-    if global_style == "default":
-        native_style, rich_style = None, "link"
-    elif global_style in ("success", "primary", "danger"):
-        native_style = rich_style = global_style
-    elif configured_style == "default":
+    category_style = get_button_style_override("channel")
+    if configured_style == "default":
         native_style, rich_style = None, "link"
     elif configured_style in ("success", "primary", "danger"):
         native_style = rich_style = configured_style
+    elif category_style == "default":
+        native_style, rich_style = None, "link"
+    elif category_style in ("success", "primary", "danger"):
+        native_style = rich_style = category_style
+    elif global_style == "default":
+        native_style, rich_style = None, "link"
+    elif global_style in ("success", "primary", "danger"):
+        native_style = rich_style = global_style
     elif highlight_top_three and position in RANK_BADGES:
         native_style = rich_style = "success"
     else:
@@ -4796,46 +4813,154 @@ GLOBAL_BUTTON_STYLE_OPTIONS = (
     ("danger", "Red"),
     ("default", "Transparent"),
 )
+BUTTON_STYLE_CATEGORIES = (
+    ("premium_groups", "Premium Groups button"),
+    ("offers", "Offer buttons"),
+    ("free_groups", "Free Groups button"),
+    ("channel", "Channel/group entries"),
+    ("plan", "Plan options"),
+    ("trial", "Free trial buttons"),
+    ("cart", "View Cart buttons"),
+    ("checkout", "Checkout and payment buttons"),
+    ("paid", "I Have Paid buttons"),
+    ("join", "Join buttons"),
+    ("contact", "Contact buttons"),
+    ("home", "Home buttons"),
+    ("back", "Back buttons"),
+    ("close", "Close buttons"),
+    ("cancel", "Cancel buttons"),
+    ("admin", "Other Admin Panel buttons"),
+    ("other", "All other buttons"),
+)
+
+def _button_style_label(style, fallback="Follow global"):
+    return dict(GLOBAL_BUTTON_STYLE_OPTIONS).get(style, fallback)
 
 def show_global_button_style_menu(chat_id, message_id):
     saved = settings_col.find_one({"_id": "global_button_style"}) or {}
-    current = saved.get("style", "auto")
-    current_label = dict(GLOBAL_BUTTON_STYLE_OPTIONS).get(current, "Automatic")
+    global_style = saved.get("style", "auto")
+    overrides = saved.get("overrides", {})
     markup = InlineKeyboardMarkup()
-    for style, label in GLOBAL_BUTTON_STYLE_OPTIONS:
-        button_style = style if style in ("success", "primary", "danger") else None
+    markup.add(InlineKeyboardButton(
+        f"Default for all buttons: {_button_style_label(global_style, 'Automatic')}",
+        callback_data="buttonglobalmenu",
+    ))
+    for category, label in BUTTON_STYLE_CATEGORIES:
+        current = overrides.get(category)
+        status = _button_style_label(current) if current else "Follow global"
         markup.add(InlineKeyboardButton(
-            label, callback_data=f"globalbtnstyle_{style}", style=button_style,
+            f"{label}: {status}", callback_data=f"buttoncatmenu_{category}",
         ))
     markup.add(InlineKeyboardButton("⬅️ Admin Panel", callback_data="admin_home"))
     edit_menu(
         chat_id,
         message_id,
-        f"<b>Button styling</b>\n\n"
-        f"Current: <b>{escape(current_label)}</b>\n\n"
-        "Choose a style for all buttons, including channel buttons and Admin Panel actions. "
-        "Channel-specific styles apply when the global setting is Automatic.",
+        "<b>Button styling</b>\n\n"
+        "Set a default style, then choose separate styles for button groups. "
+        "This covers users and Admin Panel actions, including Close and Cancel. "
+        "Individual channel styles take priority for that channel.",
         reply_markup=markup,
         parse_mode="HTML",
         delay=None,
     )
 
-@bot.callback_query_handler(func=lambda call: call.data.startswith('globalbtnstyle_'))
+def _show_button_style_choices(chat_id, message_id, title, current, prefix, include_auto):
+    options = (
+        GLOBAL_BUTTON_STYLE_OPTIONS if include_auto else
+        (("auto", "Follow global"),) + GLOBAL_BUTTON_STYLE_OPTIONS[1:]
+    )
+    current_label = (
+        ("Automatic" if include_auto else "Follow global")
+        if current == "auto" else _button_style_label(current)
+    )
+    markup = InlineKeyboardMarkup()
+    for style, label in options:
+        button_style = style if style in ("success", "primary", "danger") else None
+        markup.add(InlineKeyboardButton(
+            label, callback_data=f"{prefix}_{style}", style=button_style,
+        ))
+    markup.add(InlineKeyboardButton("⬅️ Back to Button Styling", callback_data="admin_buttonstyle"))
+    edit_menu(
+        chat_id,
+        message_id,
+        f"<b>{escape(title)}</b>\n\nCurrent: <b>{escape(current_label)}</b>",
+        reply_markup=markup,
+        parse_mode="HTML",
+        delay=None,
+    )
+
+@bot.callback_query_handler(func=lambda call: call.data == "buttonglobalmenu")
+def cb_open_global_button_style(call):
+    if not _require_admin(call):
+        return
+    saved = settings_col.find_one({"_id": "global_button_style"}) or {}
+    bot.answer_callback_query(call.id)
+    _show_button_style_choices(
+        call.message.chat.id, call.message.message_id, "All buttons",
+        saved.get("style", "auto"), "buttonglobalset", include_auto=True,
+    )
+
+@bot.callback_query_handler(func=lambda call: call.data.startswith('buttonglobalset_'))
 def cb_set_global_button_style(call):
     if not _require_admin(call):
         return
-    style = call.data.split('_', 1)[1]
+    style = call.data.rsplit('_', 1)[-1]
     valid_styles = {value for value, _ in GLOBAL_BUTTON_STYLE_OPTIONS}
     if style not in valid_styles:
         bot.answer_callback_query(call.id, "Invalid button style.")
         return
+    saved = settings_col.find_one({"_id": "global_button_style"}) or {}
     settings_col.update_one(
         {"_id": "global_button_style"},
-        {"$set": {"style": style}},
+        {"$set": {"style": style, "overrides": saved.get("overrides", {})}},
         upsert=True,
     )
     set_global_button_style(style)
-    bot.answer_callback_query(call.id, "Global button style saved.")
+    set_button_style_overrides(saved.get("overrides", {}))
+    bot.answer_callback_query(call.id, "Default button style saved.")
+    show_global_button_style_menu(call.message.chat.id, call.message.message_id)
+
+@bot.callback_query_handler(func=lambda call: call.data.startswith('buttoncatmenu_'))
+def cb_open_button_category_style(call):
+    if not _require_admin(call):
+        return
+    category = call.data.split('_', 1)[1]
+    category_labels = dict(BUTTON_STYLE_CATEGORIES)
+    if category not in category_labels:
+        bot.answer_callback_query(call.id, "Unknown button group.")
+        return
+    saved = settings_col.find_one({"_id": "global_button_style"}) or {}
+    current = (saved.get("overrides") or {}).get(category, "auto")
+    bot.answer_callback_query(call.id)
+    _show_button_style_choices(
+        call.message.chat.id, call.message.message_id, category_labels[category],
+        current, f"buttoncatset_{category}", include_auto=False,
+    )
+
+@bot.callback_query_handler(func=lambda call: call.data.startswith('buttoncatset_'))
+def cb_set_button_category_style(call):
+    if not _require_admin(call):
+        return
+    payload = call.data[len("buttoncatset_"):]
+    category, separator, style = payload.rpartition("_")
+    valid_categories = {value for value, _ in BUTTON_STYLE_CATEGORIES}
+    valid_styles = {value for value, _ in GLOBAL_BUTTON_STYLE_OPTIONS}
+    if not separator or category not in valid_categories or style not in valid_styles:
+        bot.answer_callback_query(call.id, "Invalid button style.")
+        return
+    saved = settings_col.find_one({"_id": "global_button_style"}) or {}
+    overrides = dict(saved.get("overrides") or {})
+    if style == "auto":
+        overrides.pop(category, None)
+    else:
+        overrides[category] = style
+    settings_col.update_one(
+        {"_id": "global_button_style"},
+        {"$set": {"overrides": overrides}},
+        upsert=True,
+    )
+    set_button_style_overrides(overrides)
+    bot.answer_callback_query(call.id, "Button group style saved.")
     show_global_button_style_menu(call.message.chat.id, call.message.message_id)
 
 # =====================================================================

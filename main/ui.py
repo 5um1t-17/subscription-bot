@@ -6,6 +6,7 @@ import unicodedata
 from telebot.types import InlineKeyboardButton as _TelegramInlineKeyboardButton
 
 _GLOBAL_BUTTON_STYLE = "auto"
+_BUTTON_STYLE_OVERRIDES = {}
 
 
 def set_global_button_style(style):
@@ -17,6 +18,86 @@ def set_global_button_style(style):
 
 def get_global_button_style():
     return _GLOBAL_BUTTON_STYLE
+
+
+def set_button_style_overrides(overrides):
+    global _BUTTON_STYLE_OVERRIDES
+    valid = {"success", "primary", "danger", "default"}
+    _BUTTON_STYLE_OVERRIDES = {
+        key: value for key, value in (overrides or {}).items()
+        if isinstance(key, str) and value in valid
+    }
+
+
+def get_button_style_override(category):
+    return _BUTTON_STYLE_OVERRIDES.get(category)
+
+
+def _button_style_category(text, callback_data=None):
+    callback = str(callback_data or "").casefold()
+    if callback == "main_channels":
+        return "premium_groups"
+    if callback in ("main_obundles", "main_offers"):
+        return "offers"
+    if callback == "main_free_groups":
+        return "free_groups"
+    if callback.startswith(("browse_", "freebrowse_", "manage_")):
+        return "channel"
+    if callback.startswith("obuy_"):
+        return "offers"
+    if callback.startswith("trialclaim_"):
+        return "trial"
+    if callback == "cart_view":
+        return "cart"
+    if callback.startswith("cartadd_"):
+        return "plan"
+    if callback == "cart_checkout" or callback.startswith("buypaid_"):
+        return "checkout"
+    if callback.startswith(("coutpaid_", "obpaid_")):
+        return "paid"
+    if callback in ("main_menu_back", "admin_home"):
+        return "home"
+    if callback == "ui_close":
+        return "close"
+    if "cancel" in callback or "reject" in callback:
+        return "cancel"
+    if callback.startswith(("back",)) or callback == "cart_browse":
+        return "back"
+    if callback.startswith("admin_"):
+        return "admin"
+
+    normalized = unicodedata.normalize("NFKC", str(text or "")).casefold()
+    if "view cart" in normalized or normalized.strip() == "cart":
+        return "cart"
+    if "i have paid" in normalized or "payment sent" in normalized:
+        return "paid"
+    if "free trial" in normalized or "trial" in normalized:
+        return "trial"
+    if "premium groups" in normalized:
+        return "premium_groups"
+    if "free groups" in normalized:
+        return "free_groups"
+    if "offer" in normalized:
+        return "offers"
+    if "contact" in normalized:
+        return "contact"
+    if "checkout" in normalized or "pay" in normalized or "purchase" in normalized:
+        return "checkout"
+    if "join" in normalized:
+        return "join"
+    if "close" in normalized:
+        return "close"
+    if "cancel" in normalized or "reject" in normalized:
+        return "cancel"
+    if "home" in normalized:
+        return "home"
+    if "back" in normalized or "previous" in normalized:
+        return "back"
+    if "channel" in normalized or "group" in normalized:
+        return "channel"
+    if callback or text:
+        return "admin" if callback.startswith("admin_") else "other"
+    return "other"
 
 
 def _clean_button_label(text):
@@ -143,10 +224,15 @@ def _to_sans_serif(text):
 def InlineKeyboardButton(text=None, *args, **kwargs):
     """Build a Telegram button with consistent regular sans-serif lettering."""
     source_text = kwargs.get("text") if text is None else text
-    if _GLOBAL_BUTTON_STYLE == "default":
+    category = _button_style_category(source_text, kwargs.get("callback_data"))
+    selected_style = _BUTTON_STYLE_OVERRIDES.get(category, _GLOBAL_BUTTON_STYLE)
+    rich_style = None
+    if selected_style == "default":
         kwargs["style"] = None
-    elif _GLOBAL_BUTTON_STYLE in ("success", "primary", "danger"):
-        kwargs["style"] = _GLOBAL_BUTTON_STYLE
+        rich_style = "link"
+    elif selected_style in ("success", "primary", "danger"):
+        kwargs["style"] = selected_style
+        rich_style = selected_style
     elif isinstance(source_text, str):
         normalized_text = unicodedata.normalize("NFKC", source_text).casefold()
         if re.search(r"\b(cancel|close)\b", normalized_text):
@@ -156,8 +242,6 @@ def InlineKeyboardButton(text=None, *args, **kwargs):
     else:
         text = _clean_button_label(text)
     button = _TelegramInlineKeyboardButton(text, *args, **kwargs)
-    if _GLOBAL_BUTTON_STYLE == "default":
-        button._rich_style_override = "link"
-    elif _GLOBAL_BUTTON_STYLE in ("success", "primary", "danger"):
-        button._rich_style_override = _GLOBAL_BUTTON_STYLE
+    if rich_style:
+        button._rich_style_override = rich_style
     return button
