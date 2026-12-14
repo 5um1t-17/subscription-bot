@@ -57,8 +57,11 @@ from main.config import (
     current_admin_id, is_admin_user_id,
 )
 from main.ui import (
-    InlineKeyboardButton, get_button_style_override, get_global_button_style,
+    InlineKeyboardButton, get_button_style_catalog, get_button_style_override,
+    get_global_button_style, get_individual_button_style,
+    set_button_catalog_callback, set_button_style_catalog,
     set_button_style_overrides, set_global_button_style,
+    set_individual_button_styles,
 )
 
 def _normalize_button_style_overrides(overrides):
@@ -71,11 +74,21 @@ def _normalize_button_style_overrides(overrides):
         normalized["dismiss"] = "link"
     return {key: value for key, value in normalized.items() if value}
 
+def _persist_button_catalog_entry(button_id, entry):
+    settings_col.update_one(
+        {"_id": "global_button_style"},
+        {"$set": {f"catalog.{button_id}": entry}},
+        upsert=True,
+    )
+
+set_button_catalog_callback(_persist_button_catalog_entry)
 try:
     _saved_global_button_style = settings_col.find_one({"_id": "global_button_style"}) or {}
     set_global_button_style(_saved_global_button_style.get("style", "auto"))
     _saved_button_overrides = _normalize_button_style_overrides(_saved_global_button_style.get("overrides", {}))
     set_button_style_overrides(_saved_button_overrides)
+    set_individual_button_styles(_saved_global_button_style.get("button_overrides", {}))
+    set_button_style_catalog(_saved_global_button_style.get("catalog", {}))
     if _saved_button_overrides != (_saved_global_button_style.get("overrides") or {}):
         settings_col.update_one(
             {"_id": "global_button_style"},
@@ -3051,9 +3064,16 @@ def channel_list_button(label, ch, callback_data, position=None, highlight_top_t
         native_style = rich_style = None
 
     button = InlineKeyboardButton(label, callback_data=callback_data, style=native_style)
+    individual_style = get_individual_button_style(getattr(button, "_style_catalog_id", None))
+    if individual_style in ("default", "link"):
+        native_style, rich_style = None, "link"
+    elif individual_style in ("success", "primary", "danger"):
+        native_style = rich_style = individual_style
     button.style = native_style
     if rich_style:
         button._rich_style_override = rich_style
+    elif hasattr(button, "_rich_style_override"):
+        delattr(button, "_rich_style_override")
     return button
 
 def build_channel_list(user_id, back_to_menu=False):
@@ -4857,10 +4877,15 @@ def show_global_button_style_menu(chat_id, message_id):
     saved = settings_col.find_one({"_id": "global_button_style"}) or {}
     global_style = saved.get("style", "auto")
     overrides = _normalize_button_style_overrides(saved.get("overrides", {}))
+    set_button_style_catalog(saved.get("catalog", {}))
+    catalog_count = len(get_button_style_catalog())
     markup = InlineKeyboardMarkup()
     markup.add(InlineKeyboardButton(
         f"Default for all buttons: {_button_style_label(global_style, 'Automatic')}",
         callback_data="buttonglobalmenu",
+    ))
+    markup.add(InlineKeyboardButton(
+        f"Individual buttons ({catalog_count})", callback_data="buttonitems_0",
     ))
     for category, label in BUTTON_STYLE_CATEGORIES:
         current = overrides.get(category)
@@ -4880,6 +4905,144 @@ def show_global_button_style_menu(chat_id, message_id):
         parse_mode="HTML",
         delay=None,
     )
+
+BUTTON_STYLE_CATALOG_PAGE_SIZE = 12
+
+def show_individual_button_styles(chat_id, message_id, page=0):
+    saved = settings_col.find_one({"_id": "global_button_style"}) or {}
+    set_button_style_catalog(saved.get("catalog", {}))
+    catalog = get_button_style_catalog()
+    page_count = max(1, (len(catalog) + BUTTON_STYLE_CATALOG_PAGE_SIZE - 1) // BUTTON_STYLE_CATALOG_PAGE_SIZE)
+    page = max(0, min(int(page), page_count - 1))
+    start = page * BUTTON_STYLE_CATALOG_PAGE_SIZE
+    entries = catalog[start:start + BUTTON_STYLE_CATALOG_PAGE_SIZE]
+    button_styles = saved.get("button_overrides", {}) or {}
+    category_styles = _normalize_button_style_overrides(saved.get("overrides", {}))
+    global_style = saved.get("style", "auto")
+
+    markup = InlineKeyboardMarkup()
+    label_counts = {}
+    for entry in entries:
+        label_counts[entry["label"]] = label_counts.get(entry["label"], 0) + 1
+    for entry in entries:
+        button_id = entry["key"]
+        style = button_styles.get(button_id)
+        if style is None:
+            style = category_styles.get(entry.get("category"), global_style)
+        status = _button_style_label(style, "Automatic")
+        label = entry["label"][:30]
+        if label_counts.get(entry["label"], 0) > 1 and entry.get("action"):
+            label = f"{label[:21]} · {entry['action'][:16]}"
+        markup.add(InlineKeyboardButton(
+            f"{label} · {status}", callback_data=f"buttonitem_{button_id}_{page}",
+        ))
+    navigation = []
+    if page > 0:
+        navigation.append(InlineKeyboardButton("⬅️ Previous", callback_data=f"buttonitems_{page - 1}"))
+    if page + 1 < page_count:
+        navigation.append(InlineKeyboardButton("Next ➡️", callback_data=f"buttonitems_{page + 1}"))
+    if navigation:
+        markup.row(*navigation)
+    markup.add(InlineKeyboardButton("⬅️ Back to Button Styling", callback_data="admin_buttonstyle"))
+    if catalog:
+        text = (
+            f"<b>Individual button styles</b> · {page + 1}/{page_count}\n\n"
+            "Choose a button to set its style. This choice overrides its group and global styles. "
+            "The list is alphabetical and adds buttons as their menus are opened."
+        )
+    else:
+        text = (
+            "<b>Individual button styles</b>\n\n"
+            "Button labels are added here as menus are opened. Use the bot menus first, then return here to style each button."
+        )
+    edit_menu(chat_id, message_id, text, reply_markup=markup, parse_mode="HTML", delay=None)
+
+def show_individual_button_style_choices(chat_id, message_id, button_id, page=0):
+    saved = settings_col.find_one({"_id": "global_button_style"}) or {}
+    set_button_style_catalog(saved.get("catalog", {}))
+    entry = next((item for item in get_button_style_catalog() if item.get("key") == button_id), None)
+    if not entry:
+        bot.send_message(chat_id, "That button is no longer in the style catalog.")
+        return
+    current = (saved.get("button_overrides") or {}).get(button_id, "auto")
+    markup = InlineKeyboardMarkup()
+    choices = (
+        ("auto", "Follow button group / global"),
+        ("success", "Green / Success"),
+        ("primary", "Blue / Primary"),
+        ("danger", "Red / Danger"),
+        ("link", "Transparent / Link"),
+    )
+    for style, label in choices:
+        button_style = style if style in ("success", "primary", "danger") else None
+        markup.add(InlineKeyboardButton(
+            label, callback_data=f"setbuttonitem_{button_id}_{style}_{page}", style=button_style,
+        ))
+    markup.add(InlineKeyboardButton("⬅️ Back to Individual Buttons", callback_data=f"buttonitems_{page}"))
+    current_label = _button_style_label(current, "Follow button group / global")
+    edit_menu(
+        chat_id,
+        message_id,
+        f"<b>{escape(entry.get('label') or 'Button')}</b>\n\n"
+        f"Current: <b>{escape(current_label)}</b>",
+        reply_markup=markup,
+        parse_mode="HTML",
+        delay=None,
+    )
+
+@bot.callback_query_handler(func=lambda call: call.data.startswith('buttonitems_'))
+def cb_individual_button_styles(call):
+    if not _require_admin(call):
+        return
+    try:
+        page = int(call.data.rsplit('_', 1)[1])
+    except (TypeError, ValueError):
+        bot.answer_callback_query(call.id, "Invalid button list page.")
+        return
+    bot.answer_callback_query(call.id)
+    show_individual_button_styles(call.message.chat.id, call.message.message_id, page)
+
+@bot.callback_query_handler(func=lambda call: call.data.startswith('buttonitem_'))
+def cb_choose_individual_button_style(call):
+    if not _require_admin(call):
+        return
+    try:
+        _, button_id, page_text = call.data.split('_', 2)
+        page = int(page_text)
+    except (TypeError, ValueError):
+        bot.answer_callback_query(call.id, "Invalid button entry.")
+        return
+    bot.answer_callback_query(call.id)
+    show_individual_button_style_choices(call.message.chat.id, call.message.message_id, button_id, page)
+
+@bot.callback_query_handler(func=lambda call: call.data.startswith('setbuttonitem_'))
+def cb_save_individual_button_style(call):
+    if not _require_admin(call):
+        return
+    try:
+        _, button_id, style, page_text = call.data.split('_', 3)
+        page = int(page_text)
+    except (TypeError, ValueError):
+        bot.answer_callback_query(call.id, "Invalid button style.")
+        return
+    valid_styles = {value for value, _ in GLOBAL_BUTTON_STYLE_OPTIONS}
+    if style not in valid_styles:
+        bot.answer_callback_query(call.id, "Invalid button style.")
+        return
+    saved = settings_col.find_one({"_id": "global_button_style"}) or {}
+    button_styles = dict(saved.get("button_overrides") or {})
+    if style == "auto":
+        button_styles.pop(button_id, None)
+    else:
+        button_styles[button_id] = style
+    settings_col.update_one(
+        {"_id": "global_button_style"},
+        {"$set": {"button_overrides": button_styles}},
+        upsert=True,
+    )
+    set_individual_button_styles(button_styles)
+    bot.answer_callback_query(call.id, "Button style saved.")
+    show_individual_button_styles(call.message.chat.id, call.message.message_id, page)
 
 def _show_button_style_choices(chat_id, message_id, title, current, prefix, include_auto):
     options = (

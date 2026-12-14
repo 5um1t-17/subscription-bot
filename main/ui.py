@@ -1,12 +1,16 @@
 """Shared typography cleanup for Telegram inline keyboard buttons."""
 
 import re
+import hashlib
 import unicodedata
 
 from telebot.types import InlineKeyboardButton as _TelegramInlineKeyboardButton
 
 _GLOBAL_BUTTON_STYLE = "auto"
 _BUTTON_STYLE_OVERRIDES = {}
+_INDIVIDUAL_BUTTON_STYLES = {}
+_BUTTON_STYLE_CATALOG = {}
+_BUTTON_CATALOG_CALLBACK = None
 
 
 def set_global_button_style(style):
@@ -40,6 +44,80 @@ def set_button_style_overrides(overrides):
 
 def get_button_style_override(category):
     return _BUTTON_STYLE_OVERRIDES.get(category)
+
+
+def set_individual_button_styles(styles):
+    global _INDIVIDUAL_BUTTON_STYLES
+    valid = {"success", "primary", "danger", "link"}
+    normalized = {}
+    for key, value in (styles or {}).items():
+        if value == "default":
+            value = "link"
+        if isinstance(key, str) and value in valid:
+            normalized[key] = value
+    _INDIVIDUAL_BUTTON_STYLES = normalized
+
+
+def get_individual_button_style(button_id):
+    return _INDIVIDUAL_BUTTON_STYLES.get(button_id)
+
+
+def set_button_style_catalog(entries):
+    global _BUTTON_STYLE_CATALOG
+    _BUTTON_STYLE_CATALOG = {
+        key: value for key, value in (entries or {}).items()
+        if isinstance(key, str) and isinstance(value, dict) and value.get("label")
+    }
+
+
+def get_button_style_catalog():
+    return [dict(key=key, **entry) for key, entry in sorted(
+        _BUTTON_STYLE_CATALOG.items(), key=lambda item: item[1].get("label", "").casefold()
+    )]
+
+
+def set_button_catalog_callback(callback):
+    global _BUTTON_CATALOG_CALLBACK
+    _BUTTON_CATALOG_CALLBACK = callback
+
+
+def _register_button_in_catalog(text, callback_data):
+    callback = str(callback_data or "")
+    if callback.startswith(("buttonglobal", "buttoncat", "buttonitem", "setbuttonitem")):
+        return None
+    category = _button_style_category(text, callback_data)
+    if category == "dismiss":
+        return None
+    label = _clean_button_label(text)
+    if not isinstance(label, str) or not label.strip():
+        return None
+    normalized = unicodedata.normalize("NFKC", str(text or "")).casefold().strip()
+    while normalized and unicodedata.category(normalized[0]) in ("Mn", "Cf", "Sk", "So"):
+        normalized = normalized[1:].lstrip()
+    normalized = re.sub(r"\(\s*\d+\s*\)", "", normalized)
+    normalized = re.sub(r"[₹$]\s*[\d,]+", " {price}", normalized)
+    normalized = re.sub(r"\s+", " ", normalized).strip()
+    if not normalized:
+        normalized = callback or label.casefold()
+    callback_key = callback
+    for dynamic_prefix in (
+        "browse_", "freebrowse_", "manage_", "cartadd_", "trialclaim_", "obuy_",
+        "coutpaid_", "obpaid_", "coutcancel_", "obcancel_", "setchstyle_",
+    ):
+        if callback.startswith(dynamic_prefix):
+            callback_key = dynamic_prefix.rstrip("_")
+            break
+    identity = f"{normalized}\0{callback_key}"
+    button_id = hashlib.sha256(identity.encode("utf-8")).hexdigest()[:16]
+    if button_id not in _BUTTON_STYLE_CATALOG:
+        entry = {"label": label[:80], "category": category, "action": callback_key[:40]}
+        _BUTTON_STYLE_CATALOG[button_id] = entry
+        if _BUTTON_CATALOG_CALLBACK:
+            try:
+                _BUTTON_CATALOG_CALLBACK(button_id, entry)
+            except Exception:
+                pass
+    return button_id
 
 
 def _button_style_category(text, callback_data=None):
@@ -233,7 +311,10 @@ def InlineKeyboardButton(text=None, *args, **kwargs):
     """Build a Telegram button with consistent regular sans-serif lettering."""
     source_text = kwargs.get("text") if text is None else text
     category = _button_style_category(source_text, kwargs.get("callback_data"))
-    selected_style = _BUTTON_STYLE_OVERRIDES.get(category, _GLOBAL_BUTTON_STYLE)
+    button_id = _register_button_in_catalog(source_text, kwargs.get("callback_data"))
+    selected_style = _INDIVIDUAL_BUTTON_STYLES.get(
+        button_id, _BUTTON_STYLE_OVERRIDES.get(category, _GLOBAL_BUTTON_STYLE)
+    )
     rich_style = None
     if selected_style in ("default", "link"):
         kwargs["style"] = None
@@ -250,6 +331,8 @@ def InlineKeyboardButton(text=None, *args, **kwargs):
     else:
         text = _clean_button_label(text)
     button = _TelegramInlineKeyboardButton(text, *args, **kwargs)
+    if button_id:
+        button._style_catalog_id = button_id
     if rich_style:
         button._rich_style_override = rich_style
     return button
