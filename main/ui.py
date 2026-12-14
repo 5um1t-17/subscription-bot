@@ -44,6 +44,9 @@ def get_button_style_override(category):
 
 def _button_style_category(text, callback_data=None):
     callback = str(callback_data or "").casefold()
+    normalized = unicodedata.normalize("NFKC", str(text or "")).casefold()
+    if callback == "cart_view" and re.search(r"\b(cancel|close|reject)\b", normalized):
+        return "dismiss"
     if callback == "main_channels":
         return "premium_groups"
     if callback in ("main_obundles", "main_offers"):
@@ -72,7 +75,6 @@ def _button_style_category(text, callback_data=None):
         return "dismiss"
     if callback.startswith(("back",)) or callback == "cart_browse":
         return "back"
-    normalized = unicodedata.normalize("NFKC", str(text or "")).casefold()
     if "view cart" in normalized or normalized.strip() == "cart":
         return "cart"
     if "i have paid" in normalized or "payment sent" in normalized:
