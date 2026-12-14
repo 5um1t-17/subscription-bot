@@ -5,6 +5,19 @@ import unicodedata
 
 from telebot.types import InlineKeyboardButton as _TelegramInlineKeyboardButton
 
+_GLOBAL_BUTTON_STYLE = "auto"
+
+
+def set_global_button_style(style):
+    """Set the style override applied to every newly-created bot button."""
+    global _GLOBAL_BUTTON_STYLE
+    if style in ("auto", "success", "primary", "danger", "default"):
+        _GLOBAL_BUTTON_STYLE = style
+
+
+def get_global_button_style():
+    return _GLOBAL_BUTTON_STYLE
+
 
 def _clean_button_label(text):
     if not isinstance(text, str):
@@ -130,7 +143,11 @@ def _to_sans_serif(text):
 def InlineKeyboardButton(text=None, *args, **kwargs):
     """Build a Telegram button with consistent regular sans-serif lettering."""
     source_text = kwargs.get("text") if text is None else text
-    if isinstance(source_text, str):
+    if _GLOBAL_BUTTON_STYLE == "default":
+        kwargs["style"] = None
+    elif _GLOBAL_BUTTON_STYLE in ("success", "primary", "danger"):
+        kwargs["style"] = _GLOBAL_BUTTON_STYLE
+    elif isinstance(source_text, str):
         normalized_text = unicodedata.normalize("NFKC", source_text).casefold()
         if re.search(r"\b(cancel|close)\b", normalized_text):
             kwargs["style"] = "success"
@@ -138,4 +155,9 @@ def InlineKeyboardButton(text=None, *args, **kwargs):
         kwargs["text"] = _clean_button_label(kwargs["text"])
     else:
         text = _clean_button_label(text)
-    return _TelegramInlineKeyboardButton(text, *args, **kwargs)
+    button = _TelegramInlineKeyboardButton(text, *args, **kwargs)
+    if _GLOBAL_BUTTON_STYLE == "default":
+        button._rich_style_override = "link"
+    elif _GLOBAL_BUTTON_STYLE in ("success", "primary", "danger"):
+        button._rich_style_override = _GLOBAL_BUTTON_STYLE
+    return button

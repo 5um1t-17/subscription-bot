@@ -56,7 +56,13 @@ from main.config import (
     MONGO_URI, UPI_ID, _admin_request_context, contact_admin_url,
     current_admin_id, is_admin_user_id,
 )
-from main.ui import InlineKeyboardButton
+from main.ui import InlineKeyboardButton, get_global_button_style, set_global_button_style
+
+try:
+    _saved_global_button_style = settings_col.find_one({"_id": "global_button_style"}) or {}
+    set_global_button_style(_saved_global_button_style.get("style", "auto"))
+except Exception:
+    set_global_button_style("auto")
 
 # Telegram's built-in identity when a group admin posts with "Remain anonymous" on.
 GROUP_ANONYMOUS_BOT_ID = 1087968824
@@ -2996,8 +3002,13 @@ def channel_button_label(ch, position, recent_channel_ids=None):
 
 def channel_list_button(label, ch, callback_data, position=None, highlight_top_three=False):
     """Build a channel button using its admin-selected color, if present."""
+    global_style = get_global_button_style()
     configured_style = ch.get("button_style")
-    if configured_style == "default":
+    if global_style == "default":
+        native_style, rich_style = None, "link"
+    elif global_style in ("success", "primary", "danger"):
+        native_style = rich_style = global_style
+    elif configured_style == "default":
         native_style, rich_style = None, "link"
     elif configured_style in ("success", "primary", "danger"):
         native_style = rich_style = configured_style
@@ -4706,6 +4717,7 @@ def _admin_menu_markup():
         InlineKeyboardButton("🗄 Database", callback_data="admin_dbstats"),
         InlineKeyboardButton("🖼 Menu Image", callback_data="admin_menuimage"),
     )
+    markup.add(InlineKeyboardButton("🎨 Button Styling", callback_data="admin_buttonstyle"))
     markup.add(InlineKeyboardButton("✖️ Close", callback_data="ui_close"))
     return markup
 
@@ -4767,12 +4779,64 @@ def admin_menu_action(call):
         dbstats_handler(call.message, message_id=call.message.message_id)
     elif action == 'admin_menuimage':
         _show_menu_image_settings(chat_id, call.message.message_id)
+    elif action == 'admin_buttonstyle':
+        show_global_button_style_menu(chat_id, call.message.message_id)
     elif action == 'admin_home':
         try:
             bot.clear_step_handler_by_chat_id(chat_id)
         except Exception:
             pass
         show_admin_menu(chat_id, call.message.message_id)
+
+
+GLOBAL_BUTTON_STYLE_OPTIONS = (
+    ("auto", "Automatic"),
+    ("success", "Green"),
+    ("primary", "Blue"),
+    ("danger", "Red"),
+    ("default", "Transparent"),
+)
+
+def show_global_button_style_menu(chat_id, message_id):
+    saved = settings_col.find_one({"_id": "global_button_style"}) or {}
+    current = saved.get("style", "auto")
+    current_label = dict(GLOBAL_BUTTON_STYLE_OPTIONS).get(current, "Automatic")
+    markup = InlineKeyboardMarkup()
+    for style, label in GLOBAL_BUTTON_STYLE_OPTIONS:
+        button_style = style if style in ("success", "primary", "danger") else None
+        markup.add(InlineKeyboardButton(
+            label, callback_data=f"globalbtnstyle_{style}", style=button_style,
+        ))
+    markup.add(InlineKeyboardButton("⬅️ Admin Panel", callback_data="admin_home"))
+    edit_menu(
+        chat_id,
+        message_id,
+        f"<b>Button styling</b>\n\n"
+        f"Current: <b>{escape(current_label)}</b>\n\n"
+        "Choose a style for all buttons, including channel buttons and Admin Panel actions. "
+        "Channel-specific styles apply when the global setting is Automatic.",
+        reply_markup=markup,
+        parse_mode="HTML",
+        delay=None,
+    )
+
+@bot.callback_query_handler(func=lambda call: call.data.startswith('globalbtnstyle_'))
+def cb_set_global_button_style(call):
+    if not _require_admin(call):
+        return
+    style = call.data.split('_', 1)[1]
+    valid_styles = {value for value, _ in GLOBAL_BUTTON_STYLE_OPTIONS}
+    if style not in valid_styles:
+        bot.answer_callback_query(call.id, "Invalid button style.")
+        return
+    settings_col.update_one(
+        {"_id": "global_button_style"},
+        {"$set": {"style": style}},
+        upsert=True,
+    )
+    set_global_button_style(style)
+    bot.answer_callback_query(call.id, "Global button style saved.")
+    show_global_button_style_menu(call.message.chat.id, call.message.message_id)
 
 # =====================================================================
 # FREE TRIAL PLANS (admin-managed, logically separate from paid plans)
