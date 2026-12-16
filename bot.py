@@ -3384,6 +3384,10 @@ def browse_free_group(call):
 
 def build_free_group_join(ch_data, user_id):
     """Builds (text, markup) for joining a free group."""
+    # Free groups must use the same paused/unavailable waitlist screen as paid
+    # channels. Otherwise their free Join Now action bypasses the outage pause.
+    if ch_data.get('paused') or ch_data.get('availability_status') == 'unavailable':
+        return _build_paused_plan_selection(ch_data, user_id)
     markup = InlineKeyboardMarkup()
     markup.add(InlineKeyboardButton("✅ Join Now", callback_data=f"freejoin_{ch_data['channel_id']}"))
     markup.add(InlineKeyboardButton("⬅️ 𝗕𝗮𝗰𝗸 𝘁𝗼 𝗙𝗿𝗲𝗲 𝗚𝗿𝗼𝘂𝗽𝘀", callback_data="main_free_groups"))
@@ -3431,6 +3435,10 @@ def free_group_join_handler(call):
     ch_data = channels_col.find_one({"channel_id": ch_id, "admin_id": ADMIN_ID, "is_free": True})
     if not ch_data:
         edit_menu(call.message.chat.id, call.message.message_id, "❌ This free group is no longer available.", reply_markup=None, message_obj=call.message)
+        return
+    if ch_data.get('paused') or ch_data.get('availability_status') == 'unavailable':
+        text, markup = _build_paused_plan_selection(ch_data, call.from_user.id)
+        edit_menu(call.message.chat.id, call.message.message_id, text, reply_markup=markup, parse_mode="HTML", message_obj=call.message)
         return
     user_id = call.from_user.id
     now = datetime.now()
