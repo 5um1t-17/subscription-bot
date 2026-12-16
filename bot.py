@@ -7,6 +7,8 @@ import io
 import secrets
 import traceback
 import math
+import unicodedata
+import copy
 from html import escape
 from html.parser import HTMLParser
 import telebot
@@ -57,7 +59,7 @@ from main.config import (
     current_admin_id, is_admin_user_id,
 )
 from main.ui import (
-    InlineKeyboardButton, get_button_style_catalog, get_button_style_override,
+    InlineKeyboardButton, _to_sans_serif, get_button_style_catalog, get_button_style_override,
     get_global_button_style, get_individual_button_style,
     set_button_catalog_callback, set_button_style_catalog,
     set_button_style_overrides, set_global_button_style,
@@ -2327,7 +2329,6 @@ bot.send_video = lambda chat_id, video, *args, **kwargs: _send_media_with_rich_b
 )
 bot.reply_to = _rich_reply_to
 bot.edit_message_text = _edit_text_with_rich_buttons
-
 
 def send_rich_menu(chat_id, text, reply_markup=None, delay=MENU_VANISH_SECONDS):
     """Send a rich menu and retain its normal inline-keyboard fallback."""
@@ -4659,6 +4660,323 @@ def _admin_active_subscriber_ids():
         pass
     return ids
 
+
+def _channel_id_values(chat_id):
+    """Return both Mongo representations used by older subscription records."""
+    return [int(chat_id), str(chat_id)]
+
+
+def _minimal_message_text(text):
+    """Normalize decorative Unicode alphabets to Telegram's regular text font."""
+    return unicodedata.normalize("NFKC", str(text or ""))
+
+
+_HTML_TEXT_TOKEN_RE = re.compile(
+    r"<tg-button-row\b[^>]*>.*?</tg-button-row\s*>|<tg-button\b[^>]*>.*?</tg-button\s*>|"
+    r"<code\b[^>]*>.*?</code\s*>|<pre\b[^>]*>.*?</pre\s*>|"
+    r"<!--.*?-->|<[^>]*>|&(?:#[0-9]+|#x[0-9a-fA-F]+|[A-Za-z][A-Za-z0-9]+);|"
+    r"https?://[^\s<]+|tg://[^\s<]+|(?<!\w)/[A-Za-z][A-Za-z0-9_]*(?:@[A-Za-z0-9_]+)?|"
+    r"-100\d{8,}|⁽[^⁾]*⁾(?:˖✧)?",
+    re.IGNORECASE | re.DOTALL,
+)
+_PLAIN_TEXT_TOKEN_RE = re.compile(
+    r"https?://\S+|tg://\S+|```[\s\S]*?```|`[^`\n]*`|"
+    r"(?<!\w)/[A-Za-z][A-Za-z0-9_]*(?:@[A-Za-z0-9_]+)?|-100\d{8,}|⁽[^⁾]*⁾(?:˖✧)?",
+    re.IGNORECASE,
+)
+
+
+def _style_message_text(text, parse_mode=None):
+    """Apply the same regular sans-serif lettering used on buttons to message copy.
+
+    Formatting delimiters, HTML tags/entities, links, code snippets, and compact
+    superscript tags are preserved so styling doesn't break Telegram formatting.
+    """
+    if not isinstance(text, str) or not text:
+        return text
+    mode = getattr(parse_mode, "value", parse_mode)
+    token_re = _HTML_TEXT_TOKEN_RE if str(mode or "").lower() == "html" else _PLAIN_TEXT_TOKEN_RE
+    pieces = []
+    position = 0
+    for match in token_re.finditer(text):
+        pieces.append(_to_sans_serif(unicodedata.normalize("NFKC", text[position:match.start()])))
+        pieces.append(match.group(0))
+        position = match.end()
+    pieces.append(_to_sans_serif(unicodedata.normalize("NFKC", text[position:])))
+    return "".join(pieces)
+
+
+def _style_rich_message(rich_message):
+    """Style text payloads in Telegram rich messages while retaining their markup."""
+    if rich_message is None:
+        return
+    for field, mode in (("html", "HTML"), ("markdown", "Markdown")):
+        value = getattr(rich_message, field, None)
+        if isinstance(value, str) and value:
+            try:
+                setattr(rich_message, field, _style_message_text(value, mode))
+            except Exception:
+                pass
+
+
+def _wrap_message_text_method(method, text_name, positional_index, parse_mode_name="parse_mode",
+                              parse_mode_position=None):
+    """Style a TeleBot method's text/caption argument without changing its API."""
+    original = getattr(bot, method, None)
+    if not callable(original):
+        return
+
+    def styled_method(*args, **kwargs):
+        args = list(args)
+        if kwargs.get("entities") is not None or kwargs.get("caption_entities") is not None:
+            return original(*args, **kwargs)
+        parse_mode = kwargs.get(parse_mode_name)
+        if parse_mode is None and parse_mode_position is not None and len(args) > parse_mode_position:
+            parse_mode = args[parse_mode_position]
+        if text_name in kwargs:
+            kwargs[text_name] = _style_message_text(kwargs[text_name], parse_mode)
+        elif len(args) > positional_index:
+            args[positional_index] = _style_message_text(args[positional_index], parse_mode)
+        rich_message = kwargs.get("rich_message")
+        if rich_message is not None:
+            _style_rich_message(rich_message)
+        return original(*args, **kwargs)
+
+    setattr(bot, method, styled_method)
+
+
+# Keep all outbound bot copy in the same regular sans-serif Unicode style as
+# button labels. Install these after the delivery wrappers and text helpers.
+for _method, _text_name, _position, _parse_mode_name, _parse_mode_position in (
+    ("send_message", "text", 1, "parse_mode", 2),
+    ("reply_to", "text", 1, "parse_mode", None),
+    ("send_photo", "caption", 2, "parse_mode", 3),
+    ("send_video", "caption", 6, "parse_mode", 7),
+    ("send_document", "caption", 3, "parse_mode", 5),
+    ("send_audio", "caption", 2, "parse_mode", 8),
+    ("send_animation", "caption", 6, "parse_mode", 7),
+    ("send_voice", "caption", 2, "parse_mode", 6),
+    ("edit_message_text", "text", 0, "parse_mode", 4),
+    ("edit_message_caption", "caption", 0, "parse_mode", 4),
+):
+    _wrap_message_text_method(
+        _method, _text_name, _position, _parse_mode_name, _parse_mode_position,
+    )
+
+_original_send_rich_message = getattr(bot, "send_rich_message", None)
+if callable(_original_send_rich_message):
+    def _send_styled_rich_message(*args, **kwargs):
+        rich = kwargs.get("rich_message")
+        if rich is None and len(args) > 1:
+            rich = args[1]
+        _style_rich_message(rich)
+        return _original_send_rich_message(*args, **kwargs)
+    bot.send_rich_message = _send_styled_rich_message
+
+_original_send_media_group = getattr(bot, "send_media_group", None)
+if callable(_original_send_media_group):
+    def _send_styled_media_group(chat_id, media, *args, **kwargs):
+        styled_media = []
+        for item in media or []:
+            cloned = dict(item) if isinstance(item, dict) else copy.copy(item)
+            if isinstance(cloned, dict):
+                caption = cloned.get("caption")
+                has_entities = cloned.get("caption_entities") is not None
+                mode = cloned.get("parse_mode") or kwargs.get("parse_mode")
+                if isinstance(caption, str) and not has_entities:
+                    cloned["caption"] = _style_message_text(caption, mode)
+            else:
+                caption = getattr(cloned, "caption", None)
+                has_entities = getattr(cloned, "caption_entities", None) is not None
+                mode = getattr(cloned, "parse_mode", None) or kwargs.get("parse_mode")
+                if isinstance(caption, str) and not has_entities:
+                    cloned.caption = _style_message_text(caption, mode)
+            styled_media.append(cloned)
+        return _original_send_media_group(chat_id, styled_media, *args, **kwargs)
+    bot.send_media_group = _send_styled_media_group
+
+
+def _resolve_replaced_channel_id(chat_id):
+    """Resolve stale checkout IDs to the current backup chat for that product."""
+    try:
+        old_id = int(chat_id)
+    except (TypeError, ValueError):
+        return chat_id
+    if channels_col.find_one({"channel_id": old_id}):
+        return old_id
+    replacement = channels_col.find_one({"$or": [
+        {"backup_replaced_from": old_id},
+        {"replaced_channel_ids": old_id},
+    ]})
+    try:
+        return int(replacement["channel_id"]) if replacement else old_id
+    except (TypeError, ValueError, KeyError):
+        return old_id
+
+
+def _active_channel_subscriptions(chat_id):
+    now = datetime.now().timestamp()
+    try:
+        return [sub for sub in users_col.find({"channel_id": {"$in": _channel_id_values(chat_id)}})
+                if is_active_subscription(sub, now)]
+    except Exception as e:
+        print(f"[channel_health] couldn't read subscriptions for {chat_id}: {e}", flush=True)
+        return None
+
+
+def _send_channel_unavailable_notices(channel):
+    """Notify active and lifetime subscribers once for an unavailable channel."""
+    channel_id = int(channel["channel_id"])
+    incident_id = channel.get("availability_incident_id") or str(channel_id)
+    name = _minimal_message_text(channel.get("name") or "This group/channel")
+    contact_url = contact_admin_url() or (f"tg://user?id={channel.get('admin_id') or ADMIN_ID}" if (channel.get('admin_id') or ADMIN_ID) else None)
+    for sub in (_active_channel_subscriptions(channel_id) or []):
+        user_id = sub.get("user_id")
+        try:
+            user_id = int(user_id)
+        except (TypeError, ValueError):
+            continue
+        if sub.get("unavailable_notice_for") == incident_id:
+            continue
+        markup = InlineKeyboardMarkup()
+        if contact_url:
+            markup.add(InlineKeyboardButton("Contact Admin", url=contact_url))
+        try:
+            bot.send_message(
+                user_id,
+                f"We’re sorry. {name} is currently unavailable to our bot on Telegram.\n\n"
+                "Please contact the admin. A backup group/channel will be provided as soon as it is ready.",
+                reply_markup=markup,
+            )
+            users_col.update_one({"_id": sub["_id"]}, {"$set": {"unavailable_notice_for": incident_id}})
+        except Exception as e:
+            print(f"[channel_health] couldn't notify user {user_id} about {channel_id}: {e}", flush=True)
+
+
+def _mark_channel_unavailable(channel, detail):
+    channel_id = int(channel["channel_id"])
+    previous = channels_col.find_one({"_id": channel["_id"]}) or {}
+    was_unavailable = previous.get("availability_status") == "unavailable"
+    incident_id = previous.get("availability_incident_id") if was_unavailable else secrets.token_hex(8)
+    channels_col.update_one({"_id": channel["_id"]}, {"$set": {
+        "availability_status": "unavailable",
+        "availability_incident_id": incident_id,
+        "availability_checked_at": datetime.now(),
+        "availability_detail": str(detail)[:500],
+    }})
+    channel.update({"availability_status": "unavailable", "availability_incident_id": incident_id})
+
+    if not was_unavailable or not previous.get("unavailable_admin_alerted"):
+        admin_id = int(channel.get("admin_id") or ADMIN_ID)
+        markup = InlineKeyboardMarkup()
+        markup.add(InlineKeyboardButton("➕ Add Backup", callback_data=f"chreplace_{channel_id}"))
+        try:
+            bot.send_message(
+                admin_id,
+                f"Channel unavailable\n\n{_minimal_message_text(channel.get('name') or 'Unnamed')} "
+                f"({channel_id}) cannot currently be accessed by the bot.\n"
+                "Please check its Telegram status or add a backup chat.\n\n"
+                f"Telegram response: {_minimal_message_text(str(detail)[:300])}",
+                reply_markup=markup,
+            )
+            channels_col.update_one({"_id": channel["_id"]}, {"$set": {"unavailable_admin_alerted": True}})
+        except Exception as e:
+            print(f"[channel_health] couldn't alert admin for {channel_id}: {e}", flush=True)
+
+    _send_channel_unavailable_notices(channel)
+
+
+def _is_definitive_chat_access_error(error):
+    """Avoid treating Telegram/network outages or rate limits as a banned chat."""
+    code = getattr(error, "error_code", None)
+    if code not in (400, 403):
+        return False
+    description = str(getattr(error, "description", "") or error).lower()
+    return any(phrase in description for phrase in (
+        "chat not found", "bot was kicked", "bot is not a member",
+        "bot is not a participant", "have no access to the chat",
+        "channel private",
+    ))
+
+
+def check_managed_channel_availability():
+    """Periodically check managed chats, ignoring transient Bot API failures."""
+    try:
+        me = bot.get_me()
+        for channel in channels_col.find({"channel_id": {"$exists": True}}):
+            try:
+                chat_id = int(channel["channel_id"])
+                bot.get_chat(chat_id)
+                member = bot.get_chat_member(chat_id, me.id)
+                status = getattr(member, "status", "")
+                if status in ("left", "kicked"):
+                    _mark_channel_unavailable(channel, f"bot membership status is {status}")
+                    continue
+                channels_col.update_one({"_id": channel["_id"]}, {"$set": {
+                    "availability_status": "available",
+                    "availability_checked_at": datetime.now(),
+                }, "$unset": {"availability_detail": "", "unavailable_admin_alerted": ""}})
+            except telebot.apihelper.ApiTelegramException as e:
+                if _is_definitive_chat_access_error(e):
+                    _mark_channel_unavailable(channel, e)
+                else:
+                    print(f"[channel_health] temporary Telegram check failure for {channel.get('channel_id')}: {e}", flush=True)
+            except Exception as e:
+                print(f"[channel_health] check failed for {channel.get('channel_id')}: {e}", flush=True)
+    except Exception as e:
+        print(f"[channel_health] scan failed: {e}", flush=True)
+
+
+def _send_backup_available_notices(channel_id):
+    """Issue one-use backup links to active subscribers not yet notified."""
+    channel = channels_col.find_one({"channel_id": int(channel_id)})
+    if not channel:
+        return 0, 0
+    old_id = channel.get("backup_replaced_from")
+    if old_id is not None:
+        active_filter = {"$or": [{"lifetime": True}, {"expiry": {"$gt": datetime.now().timestamp()}}]}
+        try:
+            users_col.update_many(
+                {"channel_id": {"$in": _channel_id_values(old_id)}, **active_filter},
+                {"$set": {"channel_id": int(channel_id)}, "$unset": {"unavailable_notice_for": ""}},
+            )
+        except Exception as e:
+            print(f"[channel_health] couldn't finish migrating backup subscriptions for {old_id}: {e}", flush=True)
+            return 0, 1
+        old_values = _channel_id_values(old_id)
+        for collection, label in ((free_trials_col, "free trials"), (free_trial_claims_col, "trial claims")):
+            try:
+                collection.update_many({"channel_id": {"$in": old_values}}, {"$set": {"channel_id": int(channel_id)}})
+            except Exception as e:
+                print(f"[channel_health] couldn't migrate {label} from {old_id}: {e}", flush=True)
+    now = datetime.now().timestamp()
+    pending = [sub for sub in users_col.find({"channel_id": {"$in": _channel_id_values(channel_id)}})
+               if is_active_subscription(sub, now) and sub.get("backup_notice_sent_for") != int(channel_id)]
+    sent = failed = 0
+    for sub in pending:
+        try:
+            user_id = int(sub["user_id"])
+            expiry = None if sub.get("lifetime") else sub.get("expiry")
+            invite = bot.create_chat_invite_link(
+                int(channel_id), member_limit=1,
+                expire_date=int(expiry) if expiry else None,
+            )
+            markup = InlineKeyboardMarkup()
+            markup.add(InlineKeyboardButton("Join Backup Group", url=invite.invite_link))
+            bot.send_message(
+                user_id,
+                f"Backup is ready\n\n"
+                f"A backup for {_minimal_message_text(channel.get('name') or 'your group/channel')} is now available. "
+                "Use the button below to join.",
+                reply_markup=markup,
+            )
+            users_col.update_one({"_id": sub["_id"]}, {"$set": {"backup_notice_sent_for": int(channel_id)}})
+            sent += 1
+        except Exception as e:
+            failed += 1
+            print(f"[channel_health] couldn't send backup access to {sub.get('user_id')}: {e}", flush=True)
+    return sent, failed
+
 def _kick_from_group(chat_id, user_id):
     """Remove user from this group/channel. The user is unbanned right after the
     kick (see remove_user_from_chat) so they are not kept on a block list and
@@ -6835,6 +7153,10 @@ def manage_ch(call):
     link = f"https://t.me/{bot_username}?start={ch_id}"
 
     markup = InlineKeyboardMarkup()
+    health_label = "➕ Add Backup" if ch_data.get("availability_status") == "unavailable" else "🔁 Replace Group/Channel ID"
+    markup.add(InlineKeyboardButton(health_label, callback_data=f"chreplace_{ch_id}"))
+    if ch_data.get("backup_replaced_from"):
+        markup.add(InlineKeyboardButton("📨 Retry Backup Notices", callback_data=f"chbackup_retry_{ch_id}"))
     markup.add(InlineKeyboardButton("✏️ Rename Channel", callback_data=f"renamech_{ch_id}"))
     custom_tags = ch_data.get('custom_tags', [])
     tag_status = ", ".join(custom_tags) if custom_tags else "None set"
@@ -6869,6 +7191,7 @@ def manage_ch(call):
     pause_status = "⏸ Paused (waitlist open)" if ch_data.get('paused') else "▶️ Active"
     free_status = "🆓 Free Group" if is_free else "💎 Premium"
     button_style_status = _channel_button_style_name(ch_data)
+    health_status = "⚠️ Unavailable. Backup replacement needed" if ch_data.get("availability_status") == "unavailable" else "✅ Last check: " + ("available" if ch_data.get("availability_status") == "available" else "not checked yet")
     expiry_minutes = ch_data.get('free_expiry_minutes') or 0
     expiry_status = f"{format_label(expiry_minutes)}" if expiry_minutes else "Not set"
     try:
@@ -6884,12 +7207,140 @@ def manage_ch(call):
         f"💰 Current Plans:\n{format_plans_text(ch_data)}\n\n"
         f"🔀 Position: {position_status}\n\n"
         f"🎨 Button style: {button_style_status}\n\n"
+        f"🔎 Telegram status: {health_status}\n\n"
         f"⏯ Status: {pause_status}\n"
         f"🏷 Type: {free_status}\n"
         f"⏱ Free Expiry: {expiry_status}\n"
         f"👥 On waitlist: {waitlist_count}\n\n"
         f"🖼 {ss_status}",
         reply_markup=markup, parse_mode="Markdown")
+
+
+@bot.callback_query_handler(func=lambda call: call.data.startswith("chreplace_"))
+def cb_replace_managed_channel(call):
+    if not _require_admin(call):
+        return
+    try:
+        old_id = int(call.data.split("_", 1)[1])
+    except (TypeError, ValueError):
+        bot.answer_callback_query(call.id, "Invalid channel.")
+        return
+    channel = channels_col.find_one({"channel_id": old_id})
+    if not channel:
+        bot.answer_callback_query(call.id, "Channel not found.")
+        return
+    bot.answer_callback_query(call.id)
+    prompt = bot.send_message(
+        call.message.chat.id,
+        "Send the backup group/channel ID. It should look like <code>-1001234567890</code>.\n\n"
+        "Add this bot as an administrator in the backup chat first, with permission to invite users. "
+        "The current channel will stay unchanged until the backup is verified.",
+        parse_mode="HTML",
+    )
+    bot.register_next_step_handler(prompt, _save_managed_channel_replacement, old_id, call.from_user.id)
+
+
+def _save_managed_channel_replacement(message, old_id, expected_admin_id):
+    if not message.from_user or not is_admin_user_id(message.from_user.id) or int(message.from_user.id) != int(expected_admin_id):
+        return
+    raw_id = (message.text or "").strip()
+    if not re.fullmatch(r"-100\d{5,}", raw_id):
+        retry = bot.send_message(message.chat.id, "That ID format is invalid. Send a numeric ID beginning with <code>-100</code>.", parse_mode="HTML")
+        bot.register_next_step_handler(retry, _save_managed_channel_replacement, old_id, expected_admin_id)
+        return
+    new_id = int(raw_id)
+    if new_id == int(old_id):
+        send_admin_reply("This is already the current chat ID. Send a different backup ID.", admin_user_id=expected_admin_id)
+        return
+    channel = channels_col.find_one({"channel_id": int(old_id)})
+    if not channel:
+        send_admin_reply("The managed channel no longer exists.", admin_user_id=expected_admin_id)
+        return
+    if channels_col.find_one({"channel_id": new_id}):
+        send_admin_reply("That chat ID is already listed as a separate channel. Remove or choose another backup chat first.", admin_user_id=expected_admin_id)
+        return
+
+    try:
+        backup_chat = bot.get_chat(new_id)
+        if getattr(backup_chat, "type", None) not in ("group", "supergroup", "channel"):
+            raise ValueError("The ID is not a group, supergroup, or channel.")
+        bot_member = bot.get_chat_member(new_id, bot.get_me().id)
+        status = getattr(bot_member, "status", "")
+        if status not in ("administrator", "creator"):
+            raise ValueError("The bot is not an administrator in that chat.")
+        if status != "creator" and not getattr(bot_member, "can_invite_users", False):
+            raise ValueError("The bot administrator needs the Invite Users permission to create subscriber links.")
+        # Verify link creation before changing any stored IDs, then revoke the test link.
+        test_invite = bot.create_chat_invite_link(new_id, member_limit=1, expire_date=int(time.time()) + 3600)
+        try:
+            bot.revoke_chat_invite_link(new_id, test_invite.invite_link)
+        except Exception as revoke_error:
+            print(f"[channel_health] couldn't revoke verification invite for {new_id}: {revoke_error}", flush=True)
+    except Exception as e:
+        send_admin_reply(
+            f"❌ Backup not applied. {escape(str(e))}\n\nCheck the ID and make sure the bot is an administrator with Invite Users permission.",
+            parse_mode="HTML", admin_user_id=expected_admin_id,
+        )
+        return
+
+    now = datetime.now()
+    old_values = _channel_id_values(old_id)
+    active_subs = _active_channel_subscriptions(old_id)
+    if active_subs is None:
+        send_admin_reply("❌ I couldn't read the active subscriptions, so the replacement was not applied. Please retry shortly.", admin_user_id=expected_admin_id)
+        return
+    channel_update = channels_col.update_one({"_id": channel["_id"]}, {"$set": {
+        "channel_id": new_id,
+        "backup_chat_title": getattr(backup_chat, "title", None),
+        "backup_replaced_from": int(old_id),
+        "backup_replaced_at": now,
+        "availability_status": "available",
+        "availability_checked_at": now,
+    }, "$addToSet": {"replaced_channel_ids": int(old_id)},
+        "$unset": {"availability_detail": "", "availability_incident_id": "", "unavailable_admin_alerted": ""}})
+    if not channel_update.modified_count:
+        send_admin_reply("❌ The channel could not be updated. No subscriber records were changed.", admin_user_id=expected_admin_id)
+        return
+
+    moved = 0
+    try:
+        active_filter = {"$or": [{"lifetime": True}, {"expiry": {"$gt": now.timestamp()}}]}
+        result = users_col.update_many(
+            {"channel_id": {"$in": old_values}, **active_filter},
+            {"$set": {"channel_id": new_id}, "$unset": {"unavailable_notice_for": ""}},
+        )
+        moved = result.modified_count
+        free_trials_col.update_many({"channel_id": {"$in": old_values}}, {"$set": {"channel_id": new_id}})
+        free_trial_claims_col.update_many({"channel_id": {"$in": old_values}}, {"$set": {"channel_id": new_id}})
+    except Exception as e:
+        print(f"[channel_health] couldn't migrate free-trial records from {old_id}: {e}", flush=True)
+
+    sent, failed = _send_backup_available_notices(new_id)
+    send_admin_reply(
+        f"✅ Backup chat verified and applied.\n"
+        f"Old ID: <code>{old_id}</code>\nNew ID: <code>{new_id}</code>\n"
+        f"Active subscriptions moved: {moved}\nBackup notices sent: {sent}"
+        + (f"\nNotices needing retry: {failed}" if failed else ""),
+        parse_mode="HTML", admin_user_id=expected_admin_id,
+    )
+
+
+@bot.callback_query_handler(func=lambda call: call.data.startswith("chbackup_retry_"))
+def cb_retry_backup_notices(call):
+    if not _require_admin(call):
+        return
+    try:
+        new_id = int(call.data.split("_", 2)[2])
+    except (TypeError, ValueError):
+        bot.answer_callback_query(call.id, "Invalid channel.")
+        return
+    channel = channels_col.find_one({"channel_id": new_id, "backup_replaced_from": {"$exists": True}})
+    if not channel:
+        bot.answer_callback_query(call.id, "No backup replacement is recorded.")
+        return
+    bot.answer_callback_query(call.id, "Retrying pending notices.")
+    sent, failed = _send_backup_available_notices(new_id)
+    send_admin_reply(f"Backup notices sent: {sent}. Still pending: {failed}.", admin_user_id=call.from_user.id)
 
 @bot.callback_query_handler(func=lambda call: call.data.startswith('channelstyle_'))
 def cb_channel_button_style(call):
@@ -8014,7 +8465,7 @@ def bundle_approve_handler(call):
     join_markup = InlineKeyboardMarkup(row_width=1)
     duration = doc.get('duration_minutes')
     for item in doc.get('items', []):
-        ch_id = int(item['channel_id']); name = item.get('name', str(ch_id))
+        ch_id = _resolve_replaced_channel_id(item['channel_id']); name = item.get('name', str(ch_id))
         if not channels_col.find_one({'channel_id': ch_id, 'admin_id': ADMIN_ID}):
             errors.append(f"• {escape_markdown(name)}: channel is no longer managed"); continue
         try:
@@ -8319,7 +8770,7 @@ def cout_approve_handler(call):
     # Approve each channel independently so one failing channel (e.g. the bot lost admin
     # rights there) never aborts the whole checkout and leaves it stuck in between.
     for item in doc['items']:
-        ch_id = item['channel_id']
+        ch_id = _resolve_replaced_channel_id(item['channel_id'])
         t = item['t']
         price = item['price']
         name = item['name']
@@ -9187,7 +9638,7 @@ def _bc_sched_time(message):
     if not message.text:
         send_admin_reply("❌ Please send plain text for the scheduled broadcast. Use /broadcast to try again.")
         return
-    _bc_pending_text[current_admin_id()] = message.text
+    _bc_pending_text[current_admin_id()] = _minimal_message_text(message.text)
     msg = send_prompt(ADMIN_ID,
         "⏰ *When should this drop? (IST, UTC+05:30)*\n\n"
         "Accepted formats:\n"
@@ -9388,7 +9839,7 @@ def run_scheduled_broadcasts():
                 continue  # already sent by a concurrent run
         except Exception:
             continue
-        text = doc.get('text', '')
+        text = _minimal_message_text(doc.get('text', ''))
         sent, failed = 0, 0
         errors = []
         try:
@@ -9425,12 +9876,13 @@ def do_broadcast(message):
                          admin_user_id=admin_user_id)
         return
 
+    broadcast_text = _minimal_message_text(message.text)
     token = secrets.token_urlsafe(6)
     _pending_broadcast_actions[token] = {
-        'kind': 'now', 'text': message.text,
+        'kind': 'now', 'text': broadcast_text,
         'admin_id': admin_user_id,
     }
-    preview = message.text if len(message.text) <= 350 else message.text[:347] + '...'
+    preview = broadcast_text if len(broadcast_text) <= 350 else broadcast_text[:347] + '...'
     markup = InlineKeyboardMarkup()
     markup.add(InlineKeyboardButton(f"✅ Send to {len(user_ids)} users", callback_data=f"bcconfirm_{token}"))
     markup.add(InlineKeyboardButton("Cancel", callback_data=f"bccancel_{token}"))
@@ -9441,6 +9893,7 @@ def do_broadcast(message):
 
 def _send_broadcast_now(text, admin_user_id=None):
     admin_user_id = admin_user_id or current_admin_id()
+    text = _minimal_message_text(text)
     user_ids = seen_users_col.distinct("user_id")
     if not user_ids:
         send_admin_reply("⚠️ No users have interacted with the bot yet — broadcast not sent to anyone.",
@@ -10811,6 +11264,7 @@ def _run_background_startup_work():
         ("pending reaction restore", resume_pending_reactions),
         ("Telegram command menu", setup_commands),
         ("Force Join diagnostics", _force_join_startup_diagnostics),
+        ("managed channel availability check", check_managed_channel_availability),
     ):
         _run_startup_step(name, func)
 
@@ -10827,6 +11281,7 @@ if __name__ == '__main__':
     scheduler.add_job(send_abandoned_cart_nudges, 'interval', minutes=5)
     scheduler.add_job(send_winback_offers, 'interval', minutes=15)
     scheduler.add_job(sync_all_tracked_chats, 'interval', minutes=30)
+    scheduler.add_job(check_managed_channel_availability, 'interval', hours=6)
     scheduler.add_job(cleanup_stale_fj_pending_requests, 'interval', hours=1)
     scheduler.start()
     try:
