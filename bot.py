@@ -2656,10 +2656,10 @@ def _build_paused_plan_selection(ch_data, user_id=None):
         text = (
             f"<b>{escape(ch_data['name'])}</b> was banned or has become unavailable on Telegram.\n\n"
             "Please contact the admin. Tap <b>Notify me when backup is added</b> below, "
-            "and we’ll let you know when a backup is ready."
+            "and I’ll notify you when a backup is ready."
         )
     else:
-        text = f"⏸ <b>{escape(ch_data['name'])}</b> is locked 🔒\n\nNo new sign-ups right now.\nJoin the waitlist and we'll hit you up the second it's back ⚡"
+        text = f"⏸ <b>{escape(ch_data['name'])}</b> is locked 🔒\n\nNo new sign-ups right now.\nJoin the waitlist and I’ll notify you when it’s available again."
     return text, markup
 
 def _build_plan_selection(ch_data, user_id=None):
@@ -3226,7 +3226,7 @@ def build_main_menu(username=None, user_id=None, first_name=None):
     else:
         display = "there"
     text = (f"<code>Welcome</code>, <b>{display}</b>.\n\n\n"
-            "<code>- Choose a group or explore our offers below.</code>\n\n")
+            "<code>- Choose a group or explore the offers below.</code>\n\n")
     return text, markup
 
 def _render_main_menu(chat_id, user_id=None, message_id=None, username=None, first_name=None):
@@ -4973,7 +4973,7 @@ def _send_channel_unavailable_notices(channel):
             )
             sent_message = bot.send_message(
                 user_id,
-                f"I’m sorry. {name} is currently unavailable to our bot on Telegram.\n\n"
+                f"I’m sorry. I can’t currently access {name} on Telegram.\n\n"
                 "Please contact the admin. A backup group/channel will be provided as soon as it is ready.",
                 reply_markup=markup,
                 vanish_delay=None,
@@ -5275,7 +5275,7 @@ def _replace_previous_outage_notices(channel, replacement_id=None):
                 markup.add(InlineKeyboardButton("Contact Admin", url=contact_url))
             sent_message = bot.send_message(
                 user_id,
-                f"I’m sorry. {name} is currently unavailable to our bot on Telegram.\n\n"
+                f"I’m sorry. I can’t currently access {name} on Telegram.\n\n"
                 "Please contact the admin. A backup group/channel will be provided as soon as it is ready.",
                 reply_markup=markup,
                 vanish_delay=None,
