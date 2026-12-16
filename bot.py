@@ -4994,6 +4994,12 @@ def _mark_channel_unavailable(channel, detail):
             "unavailable_admin_alerted": False,
         }},
     )
+    # Automatically close sales only when the channel wasn't already paused by
+    # the admin, so a later backup can restore the prior manual pause state.
+    channels_col.update_one(
+        {"_id": channel["_id"], "availability_status": "unavailable", "paused": {"$ne": True}},
+        {"$set": {"paused": True, "availability_auto_paused": True}},
+    )
     previous = channels_col.find_one({"_id": channel["_id"]}) or {}
     incident_id = previous.get("availability_incident_id")
     if not incident_id:
@@ -7378,8 +7384,11 @@ def manage_ch(call):
     markup.add(InlineKeyboardButton("🖼 Manage Preview", callback_data=f"pvmanage_{ch_id}"))
     markup.add(InlineKeyboardButton("➕ Replace Preview Media", callback_data=f"editss_{ch_id}"))
     markup.add(InlineKeyboardButton("🔀 Reorder Channels", callback_data="chorder_menu"))
-    markup.add(InlineKeyboardButton(("▶️ Resume Channel" if ch_data.get('paused') else "⏸ Pause Channel"),
-                                    callback_data=f"pausech_{ch_id}"))
+    if ch_data.get("availability_status") == "unavailable" and ch_data.get("paused"):
+        pause_button_label = "🔒 Paused until backup"
+    else:
+        pause_button_label = "▶️ Resume Channel" if ch_data.get('paused') else "⏸ Pause Channel"
+    markup.add(InlineKeyboardButton(pause_button_label, callback_data=f"pausech_{ch_id}"))
     is_free = ch_data.get('is_free')
     free_label = "❌ Disable Free Group" if is_free else "🆓 Make Free Group"
     markup.add(InlineKeyboardButton(free_label, callback_data=f"togglefree_{ch_id}"))
@@ -7498,15 +7507,25 @@ def _save_managed_channel_replacement(message, old_id, expected_admin_id):
     if active_subs is None:
         send_admin_reply("❌ I couldn't read the active subscriptions, so the replacement was not applied. Please retry shortly.", admin_user_id=expected_admin_id)
         return
-    channel_update = channels_col.update_one({"_id": channel["_id"]}, {"$set": {
+    replacement_set = {
         "channel_id": new_id,
         "backup_chat_title": getattr(backup_chat, "title", None),
         "backup_replaced_from": int(old_id),
         "backup_replaced_at": now,
         "availability_status": "available",
         "availability_checked_at": now,
-    }, "$addToSet": {"replaced_channel_ids": int(old_id)},
-        "$unset": {"availability_detail": "", "availability_incident_id": "", "unavailable_admin_alerted": ""}})
+    }
+    replacement_unset = {
+        "availability_detail": "", "availability_incident_id": "",
+        "unavailable_admin_alerted": "", "availability_auto_paused": "",
+    }
+    if channel.get("availability_auto_paused") is True:
+        replacement_set["paused"] = False
+    channel_update = channels_col.update_one({"_id": channel["_id"]}, {
+        "$set": replacement_set,
+        "$addToSet": {"replaced_channel_ids": int(old_id)},
+        "$unset": replacement_unset,
+    })
     if not channel_update.modified_count:
         send_admin_reply("❌ The channel could not be updated. No subscriber records were changed.", admin_user_id=expected_admin_id)
         return
@@ -7716,6 +7735,9 @@ def cb_toggle_pause(call):
     ch_data = channels_col.find_one({"channel_id": ch_id})
     if not ch_data:
         send_admin_reply("❌ Channel not found.")
+        return
+    if ch_data.get("availability_status") == "unavailable" and ch_data.get("paused"):
+        send_admin_reply("This channel is unavailable. Add a verified backup before resuming it.")
         return
     now_paused = not ch_data.get('paused')
     try:
