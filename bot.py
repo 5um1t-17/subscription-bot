@@ -4860,25 +4860,25 @@ def _unique_active_subscriptions(chat_id):
     return {user_id: pair[1] for user_id, pair in by_user.items()}
 
 
-def _claim_subscription_notice(chat_id, user_id, claim_field, sent_field, token):
+def _claim_subscription_notice(chat_id, user_id, claim_field, sent_field, token,
+                               active_only=True, channel_ids=None):
     """Atomically reserve a per-user notice across duplicate subscription records."""
     now = datetime.now()
     base_query = {
-        "channel_id": {"$in": _channel_id_values(chat_id)},
+        "channel_id": {"$in": channel_ids or _channel_id_values(chat_id)},
         "user_id": {"$in": [int(user_id), str(user_id)]},
     }
-    query = {
-        **base_query,
-        "$and": [
-            {"$or": [{"lifetime": True}, {"expiry": {"$gt": now.timestamp()}}]},
-            {sent_field: {"$ne": token}},
-            {"$or": [
-                {f"{claim_field}.token": {"$exists": False}},
-                {f"{claim_field}.token": {"$ne": token}},
-                {f"{claim_field}.claimed_at": {"$lt": now - timedelta(minutes=15)}},
-            ]},
-        ],
-    }
+    conditions = [
+        {sent_field: {"$ne": token}},
+        {"$or": [
+            {f"{claim_field}.token": {"$exists": False}},
+            {f"{claim_field}.token": {"$ne": token}},
+            {f"{claim_field}.claimed_at": {"$lt": now - timedelta(minutes=15)}},
+        ]},
+    ]
+    if active_only:
+        conditions.insert(0, {"$or": [{"lifetime": True}, {"expiry": {"$gt": now.timestamp()}}]})
+    query = {**base_query, "$and": conditions}
     result = users_col.update_many(query, {"$set": {
         f"{claim_field}.token": token,
         f"{claim_field}.claimed_at": now,
@@ -5189,6 +5189,100 @@ def _send_backup_available_notices(channel_id):
             failed += 1
             print(f"[channel_health] couldn't send backup access to {user_id}: {e}", flush=True)
     return sent, failed
+
+
+def _replace_previous_outage_notices(channel, replacement_id=None):
+    """Delete tracked apology messages and send the corrected copy to prior recipients."""
+    current_id = int(channel["channel_id"])
+    ids = [current_id, channel.get("backup_replaced_from")]
+    ids.extend(channel.get("replaced_channel_ids") or [])
+    channel_values = []
+    for value in ids:
+        try:
+            parsed = int(value)
+        except (TypeError, ValueError):
+            continue
+        for stored in (parsed, str(parsed)):
+            if stored not in channel_values:
+                channel_values.append(stored)
+    try:
+        previous_recipients = users_col.find({
+            "channel_id": {"$in": channel_values},
+            "unavailable_notice_for": {"$exists": True, "$ne": None},
+        })
+        user_ids = set()
+        for sub in previous_recipients:
+            try:
+                user_ids.add(int(sub["user_id"]))
+            except (KeyError, TypeError, ValueError):
+                continue
+    except Exception as e:
+        print(f"[channel_health] couldn't find previous apology recipients for {current_id}: {e}", flush=True)
+        return 0, 0, 1
+
+    replacement_id = replacement_id or secrets.token_hex(8)
+    name = _minimal_message_text(channel.get("name") or "This group/channel")
+    contact_url = contact_admin_url() or (f"tg://user?id={channel.get('admin_id') or ADMIN_ID}" if (channel.get('admin_id') or ADMIN_ID) else None)
+    sent = deleted = failed = 0
+    for user_id in user_ids:
+        try:
+            claimed, user_query = _claim_subscription_notice(
+                current_id, user_id, "unavailable_notice_claim", "unavailable_notice_for",
+                replacement_id, active_only=False, channel_ids=channel_values,
+            )
+        except Exception as e:
+            failed += 1
+            print(f"[channel_health] couldn't claim corrected apology for {user_id}: {e}", flush=True)
+            continue
+        if not claimed:
+            continue
+        try:
+            tracked_messages = list(users_col.find({
+                **user_query,
+                "unavailable_notice_message_id": {"$exists": True},
+            }))
+            for old_notice in tracked_messages:
+                try:
+                    bot.delete_message(
+                        int(old_notice.get("unavailable_notice_chat_id") or user_id),
+                        int(old_notice["unavailable_notice_message_id"]),
+                    )
+                    deleted += 1
+                except Exception:
+                    pass
+            _delete_stored_subscription_notice(
+                user_query, "unavailable_notice_message_id", "unavailable_notice_chat_id",
+            )
+            markup = InlineKeyboardMarkup()
+            if contact_url:
+                markup.add(InlineKeyboardButton("Contact Admin", url=contact_url))
+            sent_message = bot.send_message(
+                user_id,
+                f"I’m sorry. {name} is currently unavailable to our bot on Telegram.\n\n"
+                "Please contact the admin. A backup group/channel will be provided as soon as it is ready.",
+                reply_markup=markup,
+                vanish_delay=None,
+            )
+            users_col.update_many(
+                {**user_query, "unavailable_notice_claim.token": replacement_id},
+                {"$set": {
+                    "unavailable_notice_for": replacement_id,
+                    "unavailable_notice_message_id": sent_message.message_id,
+                    "unavailable_notice_chat_id": user_id,
+                }, "$unset": {"unavailable_notice_claim": ""}},
+            )
+            sent += 1
+        except Exception as e:
+            try:
+                users_col.update_many(
+                    {**user_query, "unavailable_notice_claim.token": replacement_id},
+                    {"$unset": {"unavailable_notice_claim": ""}},
+                )
+            except Exception:
+                pass
+            failed += 1
+            print(f"[channel_health] couldn't replace apology for {user_id}: {e}", flush=True)
+    return sent, deleted, failed
 
 def _kick_from_group(chat_id, user_id):
     """Remove user from this group/channel. The user is unbanned right after the
@@ -7370,6 +7464,7 @@ def manage_ch(call):
     markup.add(InlineKeyboardButton(health_label, callback_data=f"chreplace_{ch_id}"))
     if ch_data.get("availability_status") == "unavailable":
         markup.add(InlineKeyboardButton("↻ Resend Outage Notices", callback_data=f"chnotice_retry_{ch_id}"))
+    markup.add(InlineKeyboardButton("🗑 Replace Previous Sorry Notices", callback_data=f"chnotice_replace_{ch_id}"))
     if ch_data.get("backup_replaced_from"):
         markup.add(InlineKeyboardButton("📨 Retry Backup Notices", callback_data=f"chbackup_retry_{ch_id}"))
     markup.add(InlineKeyboardButton("✏️ Rename Channel", callback_data=f"renamech_{ch_id}"))
@@ -7580,9 +7675,9 @@ def cb_resend_outage_notices(call):
     except (TypeError, ValueError):
         bot.answer_callback_query(call.id, "Invalid channel.")
         return
-    channel = channels_col.find_one({"channel_id": channel_id, "availability_status": "unavailable"})
+    channel = channels_col.find_one({"channel_id": channel_id})
     if not channel:
-        bot.answer_callback_query(call.id, "This channel is no longer marked unavailable.")
+        bot.answer_callback_query(call.id, "This channel could not be found.")
         return
     new_incident_id = secrets.token_hex(8)
     updated = channels_col.update_one(
@@ -7598,6 +7693,56 @@ def cb_resend_outage_notices(call):
     channel["availability_incident_id"] = new_incident_id
     bot.answer_callback_query(call.id, "Resending to the admin and active subscribers.")
     _mark_channel_unavailable(channel, channel.get("availability_detail") or "administrator requested a reminder")
+
+
+@bot.callback_query_handler(func=lambda call: call.data.startswith("chnotice_replace_"))
+def cb_replace_previous_sorry_notices(call):
+    if not _require_admin(call):
+        return
+    try:
+        channel_id = int(call.data.split("_", 2)[2])
+    except (TypeError, ValueError):
+        bot.answer_callback_query(call.id, "Invalid channel.")
+        return
+    channel = channels_col.find_one({"channel_id": channel_id, "availability_status": "unavailable"})
+    if not channel:
+        bot.answer_callback_query(call.id, "This channel is no longer marked unavailable.")
+        return
+    replacement_id = secrets.token_hex(8)
+    try:
+        claim = channels_col.update_one(
+            {"_id": channel["_id"], "$or": [
+                {"sorry_replace_claim.token": {"$exists": False}},
+                {"sorry_replace_claim.claimed_at": {"$lt": datetime.now() - timedelta(minutes=15)}},
+            ]},
+            {"$set": {"sorry_replace_claim.token": replacement_id,
+                       "sorry_replace_claim.claimed_at": datetime.now()}},
+        )
+    except Exception as e:
+        bot.answer_callback_query(call.id, "Couldn't start the replacement.")
+        print(f"[channel_health] couldn't claim apology replacement for {channel_id}: {e}", flush=True)
+        return
+    if not claim.modified_count:
+        bot.answer_callback_query(call.id, "An apology replacement is already running.")
+        return
+    bot.answer_callback_query(call.id, "Replacing previous apologies where possible.")
+    try:
+        sent, deleted, failed = _replace_previous_outage_notices(channel, replacement_id)
+        send_admin_reply(
+            f"Updated apology sent to {sent} previous recipient(s).\n"
+            f"Deleted tracked old messages: {deleted}.\n"
+            f"Failed notices: {failed}.\n\n"
+            "Older messages without saved message IDs could not be deleted.",
+            admin_user_id=call.from_user.id,
+        )
+    finally:
+        try:
+            channels_col.update_one(
+                {"_id": channel["_id"], "sorry_replace_claim.token": replacement_id},
+                {"$unset": {"sorry_replace_claim": ""}},
+            )
+        except Exception as e:
+            print(f"[channel_health] couldn't release apology replacement claim for {channel_id}: {e}", flush=True)
 
 @bot.callback_query_handler(func=lambda call: call.data.startswith('channelstyle_'))
 def cb_channel_button_style(call):
