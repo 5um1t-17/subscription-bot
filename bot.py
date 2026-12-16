@@ -2632,6 +2632,7 @@ def format_plans_text(ch_data):
 def _build_paused_plan_selection(ch_data, user_id=None):
     """Plan-picker UI for a paused channel: no pricing is sold, users can instead
     join a waitlist so they're notified the moment the channel is back."""
+    unavailable = ch_data.get("availability_status") == "unavailable"
     markup = InlineKeyboardMarkup()
     on_waitlist = False
     if user_id:
@@ -2642,7 +2643,8 @@ def _build_paused_plan_selection(ch_data, user_id=None):
     if on_waitlist:
         markup.add(InlineKeyboardButton("✅ You're on the waitlist", callback_data=f"waitlist_{ch_data['channel_id']}"))
     else:
-        markup.add(InlineKeyboardButton("🔔 𝙉𝙤𝙩𝙞𝙛𝙮 𝙢𝙚 𝙬𝙝𝙚𝙣 𝙞𝙩'𝙨 𝙗𝙖𝙘𝙠", callback_data=f"waitlist_{ch_data['channel_id']}"))
+        notify_label = "🔔 Notify me when backup is added" if unavailable else "🔔 𝙉𝙤𝙩𝙞𝙛𝙮 𝙢𝙚 𝙬𝙝𝙚𝙣 𝙞𝙩'𝙨 𝙗𝙖𝙘𝙠"
+        markup.add(InlineKeyboardButton(notify_label, callback_data=f"waitlist_{ch_data['channel_id']}"))
 
     markup.add(InlineKeyboardButton("⬅️ 𝗕𝗮𝗰𝗸 𝘁𝗼 𝗖𝗵𝗮𝗻𝗻𝗲𝗹𝘀", callback_data="cart_browse"))
     markup.add(InlineKeyboardButton("𝗛𝗼𝗺𝗲", callback_data="main_menu_back"))
@@ -2650,7 +2652,14 @@ def _build_paused_plan_selection(ch_data, user_id=None):
     if contact_url:
         markup.add(InlineKeyboardButton("📞 𝘾𝙤𝙣𝙩𝙖𝙘𝙩 𝘼𝙙𝙢𝙞𝙣", url=contact_url))
     desc_part = f"\n\n📝 <b>About:</b> <b><i>{escape(ch_data['description'])}</i></b>" if ch_data.get('description') else ""
-    text = f"⏸ <b>{escape(ch_data['name'])}</b> is locked 🔒\n\nNo new sign-ups right now.\nJoin the waitlist and we'll hit you up the second it's back ⚡"
+    if unavailable:
+        text = (
+            f"<b>{escape(ch_data['name'])}</b> was banned or has become unavailable on Telegram.\n\n"
+            "Please contact the admin. Tap <b>Notify me when backup is added</b> below, "
+            "and we’ll let you know when a backup is ready."
+        )
+    else:
+        text = f"⏸ <b>{escape(ch_data['name'])}</b> is locked 🔒\n\nNo new sign-ups right now.\nJoin the waitlist and we'll hit you up the second it's back ⚡"
     return text, markup
 
 def _build_plan_selection(ch_data, user_id=None):
