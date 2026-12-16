@@ -4904,6 +4904,25 @@ def _subscription_notice_recipients(chat_id, sent_field, token):
         return None
 
 
+def _delete_stored_subscription_notice(user_query, message_id_field, chat_id_field):
+    """Delete tracked notices when replacing them with a newer status message."""
+    try:
+        for sub in users_col.find({**user_query, message_id_field: {"$exists": True}}):
+            try:
+                recipient_id = int(sub.get("user_id"))
+                chat_id = int(sub.get(chat_id_field) or recipient_id)
+                message_id = int(sub[message_id_field])
+                bot.delete_message(chat_id, message_id)
+            except Exception:
+                continue
+        users_col.update_many(
+            user_query,
+            {"$unset": {message_id_field: "", chat_id_field: ""}},
+        )
+    except Exception as e:
+        print(f"[channel_health] couldn't clear previous subscriber notice: {e}", flush=True)
+
+
 def _send_channel_unavailable_notices(channel):
     """Notify active and lifetime subscribers once for an unavailable channel."""
     channel_id = int(channel["channel_id"])
@@ -4932,16 +4951,23 @@ def _send_channel_unavailable_notices(channel):
         if not claimed:
             continue
         try:
-            bot.send_message(
+            _delete_stored_subscription_notice(
+                user_query, "unavailable_notice_message_id", "unavailable_notice_chat_id",
+            )
+            sent_message = bot.send_message(
                 user_id,
-                f"We’re sorry. {name} is currently unavailable to our bot on Telegram.\n\n"
+                f"I’m sorry. {name} is currently unavailable to our bot on Telegram.\n\n"
                 "Please contact the admin. A backup group/channel will be provided as soon as it is ready.",
                 reply_markup=markup,
                 vanish_delay=None,
             )
             users_col.update_many(
                 {**user_query, "unavailable_notice_claim.token": incident_id},
-                {"$set": {"unavailable_notice_for": incident_id}, "$unset": {"unavailable_notice_claim": ""}},
+                {"$set": {
+                    "unavailable_notice_for": incident_id,
+                    "unavailable_notice_message_id": sent_message.message_id,
+                    "unavailable_notice_chat_id": user_id,
+                }, "$unset": {"unavailable_notice_claim": ""}},
             )
         except Exception as e:
             try:
@@ -5112,6 +5138,9 @@ def _send_backup_available_notices(channel_id):
             continue
         invite = None
         try:
+            _delete_stored_subscription_notice(
+                user_query, "unavailable_notice_message_id", "unavailable_notice_chat_id",
+            )
             expiry = None if sub.get("lifetime") else sub.get("expiry")
             if isinstance(expiry, datetime):
                 expiry = expiry.timestamp()
@@ -5121,7 +5150,7 @@ def _send_backup_available_notices(channel_id):
             )
             markup = InlineKeyboardMarkup()
             markup.add(InlineKeyboardButton("Join Backup Group", url=invite.invite_link))
-            bot.send_message(
+            sent_message = bot.send_message(
                 user_id,
                 f"Backup is ready\n\n"
                 f"A backup for {_minimal_message_text(channel.get('name') or 'your group/channel')} is now available. "
@@ -5131,7 +5160,11 @@ def _send_backup_available_notices(channel_id):
             )
             users_col.update_many(
                 {**user_query, "backup_notice_claim.token": int(channel_id)},
-                {"$set": {"backup_notice_sent_for": int(channel_id)}, "$unset": {"backup_notice_claim": ""}},
+                {"$set": {
+                    "backup_notice_sent_for": int(channel_id),
+                    "backup_notice_message_id": sent_message.message_id,
+                    "backup_notice_chat_id": user_id,
+                }, "$unset": {"backup_notice_claim": ""}},
             )
             sent += 1
         except Exception as e:
