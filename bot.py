@@ -7329,6 +7329,8 @@ def manage_ch(call):
     markup = InlineKeyboardMarkup()
     health_label = "➕ Add Backup" if ch_data.get("availability_status") == "unavailable" else "🔁 Replace Group/Channel ID"
     markup.add(InlineKeyboardButton(health_label, callback_data=f"chreplace_{ch_id}"))
+    if ch_data.get("availability_status") == "unavailable":
+        markup.add(InlineKeyboardButton("↻ Resend Outage Notices", callback_data=f"chnotice_retry_{ch_id}"))
     if ch_data.get("backup_replaced_from"):
         markup.add(InlineKeyboardButton("📨 Retry Backup Notices", callback_data=f"chbackup_retry_{ch_id}"))
     markup.add(InlineKeyboardButton("✏️ Rename Channel", callback_data=f"renamech_{ch_id}"))
@@ -7515,6 +7517,35 @@ def cb_retry_backup_notices(call):
     bot.answer_callback_query(call.id, "Retrying pending notices.")
     sent, failed = _send_backup_available_notices(new_id)
     send_admin_reply(f"Backup notices sent: {sent}. Still pending: {failed}.", admin_user_id=call.from_user.id)
+
+
+@bot.callback_query_handler(func=lambda call: call.data.startswith("chnotice_retry_"))
+def cb_resend_outage_notices(call):
+    if not _require_admin(call):
+        return
+    try:
+        channel_id = int(call.data.split("_", 2)[2])
+    except (TypeError, ValueError):
+        bot.answer_callback_query(call.id, "Invalid channel.")
+        return
+    channel = channels_col.find_one({"channel_id": channel_id, "availability_status": "unavailable"})
+    if not channel:
+        bot.answer_callback_query(call.id, "This channel is no longer marked unavailable.")
+        return
+    new_incident_id = secrets.token_hex(8)
+    updated = channels_col.update_one(
+        {"_id": channel["_id"], "availability_status": "unavailable"},
+        {"$set": {
+            "availability_incident_id": new_incident_id,
+            "unavailable_admin_alerted": False,
+        }, "$unset": {"unavailable_admin_alert_claim": ""}},
+    )
+    if not updated.modified_count:
+        bot.answer_callback_query(call.id, "Couldn't start a new notice attempt.")
+        return
+    channel["availability_incident_id"] = new_incident_id
+    bot.answer_callback_query(call.id, "Resending to the admin and active subscribers.")
+    _mark_channel_unavailable(channel, channel.get("availability_detail") or "administrator requested a reminder")
 
 @bot.callback_query_handler(func=lambda call: call.data.startswith('channelstyle_'))
 def cb_channel_button_style(call):
