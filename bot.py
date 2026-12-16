@@ -4817,10 +4817,90 @@ def _resolve_replaced_channel_id(chat_id):
 def _active_channel_subscriptions(chat_id):
     now = datetime.now().timestamp()
     try:
-        return [sub for sub in users_col.find({"channel_id": {"$in": _channel_id_values(chat_id)}})
-                if is_active_subscription(sub, now)]
+        active = []
+        for sub in users_col.find({"channel_id": {"$in": _channel_id_values(chat_id)}}):
+            if sub.get("lifetime") is True:
+                active.append(sub)
+                continue
+            expiry = sub.get("expiry")
+            if isinstance(expiry, datetime):
+                expiry = expiry.timestamp()
+            try:
+                if expiry is not None and float(expiry) > now:
+                    active.append(sub)
+            except (TypeError, ValueError, OverflowError):
+                continue
+        return active
     except Exception as e:
         print(f"[channel_health] couldn't read subscriptions for {chat_id}: {e}", flush=True)
+        return None
+
+
+def _unique_active_subscriptions(chat_id):
+    """Return one current subscription per Telegram user for this channel."""
+    subscriptions = _active_channel_subscriptions(chat_id)
+    if subscriptions is None:
+        return None
+    by_user = {}
+    for sub in subscriptions:
+        try:
+            user_id = int(sub["user_id"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        expiry = sub.get("expiry")
+        if isinstance(expiry, datetime):
+            expiry = expiry.timestamp()
+        try:
+            score = float("inf") if sub.get("lifetime") is True else float(expiry)
+        except (TypeError, ValueError, OverflowError):
+            score = 0
+        previous = by_user.get(user_id)
+        if previous is None or score > previous[0]:
+            by_user[user_id] = (score, sub)
+    return {user_id: pair[1] for user_id, pair in by_user.items()}
+
+
+def _claim_subscription_notice(chat_id, user_id, claim_field, sent_field, token):
+    """Atomically reserve a per-user notice across duplicate subscription records."""
+    now = datetime.now()
+    base_query = {
+        "channel_id": {"$in": _channel_id_values(chat_id)},
+        "user_id": {"$in": [int(user_id), str(user_id)]},
+    }
+    query = {
+        **base_query,
+        "$and": [
+            {"$or": [{"lifetime": True}, {"expiry": {"$gt": now.timestamp()}}]},
+            {sent_field: {"$ne": token}},
+            {"$or": [
+                {f"{claim_field}.token": {"$exists": False}},
+                {f"{claim_field}.token": {"$ne": token}},
+                {f"{claim_field}.claimed_at": {"$lt": now - timedelta(minutes=15)}},
+            ]},
+        ],
+    }
+    result = users_col.update_many(query, {"$set": {
+        f"{claim_field}.token": token,
+        f"{claim_field}.claimed_at": now,
+    }})
+    return result.modified_count > 0, base_query
+
+
+def _subscription_notice_recipients(chat_id, sent_field, token):
+    """Find users already notified, including legacy duplicate subscription rows."""
+    notified = set()
+    try:
+        for sub in users_col.find({
+            "channel_id": {"$in": _channel_id_values(chat_id)},
+            sent_field: token,
+        }):
+            try:
+                notified.add(int(sub["user_id"]))
+            except (KeyError, TypeError, ValueError):
+                continue
+        return notified
+    except Exception as e:
+        print(f"[channel_health] couldn't check prior notices for {chat_id}: {e}", flush=True)
         return None
 
 
@@ -4830,58 +4910,118 @@ def _send_channel_unavailable_notices(channel):
     incident_id = channel.get("availability_incident_id") or str(channel_id)
     name = _minimal_message_text(channel.get("name") or "This group/channel")
     contact_url = contact_admin_url() or (f"tg://user?id={channel.get('admin_id') or ADMIN_ID}" if (channel.get('admin_id') or ADMIN_ID) else None)
-    for sub in (_active_channel_subscriptions(channel_id) or []):
-        user_id = sub.get("user_id")
-        try:
-            user_id = int(user_id)
-        except (TypeError, ValueError):
-            continue
-        if sub.get("unavailable_notice_for") == incident_id:
+    subscriptions = _unique_active_subscriptions(channel_id)
+    if subscriptions is None:
+        return
+    already_notified = _subscription_notice_recipients(channel_id, "unavailable_notice_for", incident_id)
+    if already_notified is None:
+        return
+    for user_id in subscriptions:
+        if user_id in already_notified:
             continue
         markup = InlineKeyboardMarkup()
         if contact_url:
             markup.add(InlineKeyboardButton("Contact Admin", url=contact_url))
+        try:
+            claimed, user_query = _claim_subscription_notice(
+                channel_id, user_id, "unavailable_notice_claim", "unavailable_notice_for", incident_id,
+            )
+        except Exception as e:
+            print(f"[channel_health] couldn't claim outage notice for user {user_id}: {e}", flush=True)
+            continue
+        if not claimed:
+            continue
         try:
             bot.send_message(
                 user_id,
                 f"We’re sorry. {name} is currently unavailable to our bot on Telegram.\n\n"
                 "Please contact the admin. A backup group/channel will be provided as soon as it is ready.",
                 reply_markup=markup,
+                vanish_delay=None,
             )
-            users_col.update_one({"_id": sub["_id"]}, {"$set": {"unavailable_notice_for": incident_id}})
+            users_col.update_many(
+                {**user_query, "unavailable_notice_claim.token": incident_id},
+                {"$set": {"unavailable_notice_for": incident_id}, "$unset": {"unavailable_notice_claim": ""}},
+            )
         except Exception as e:
+            try:
+                users_col.update_many(
+                    {**user_query, "unavailable_notice_claim.token": incident_id},
+                    {"$unset": {"unavailable_notice_claim": ""}},
+                )
+            except Exception:
+                pass
             print(f"[channel_health] couldn't notify user {user_id} about {channel_id}: {e}", flush=True)
 
 
 def _mark_channel_unavailable(channel, detail):
     channel_id = int(channel["channel_id"])
+    checked_at = datetime.now()
+    new_incident_id = secrets.token_hex(8)
+    transition = channels_col.update_one(
+        {"_id": channel["_id"], "availability_status": {"$ne": "unavailable"}},
+        {"$set": {
+            "availability_status": "unavailable",
+            "availability_incident_id": new_incident_id,
+            "availability_checked_at": checked_at,
+            "availability_detail": str(detail)[:500],
+            "unavailable_admin_alerted": False,
+        }},
+    )
     previous = channels_col.find_one({"_id": channel["_id"]}) or {}
-    was_unavailable = previous.get("availability_status") == "unavailable"
-    incident_id = previous.get("availability_incident_id") if was_unavailable else secrets.token_hex(8)
-    channels_col.update_one({"_id": channel["_id"]}, {"$set": {
-        "availability_status": "unavailable",
-        "availability_incident_id": incident_id,
-        "availability_checked_at": datetime.now(),
-        "availability_detail": str(detail)[:500],
-    }})
+    incident_id = previous.get("availability_incident_id")
+    if not incident_id:
+        channels_col.update_one(
+            {"_id": channel["_id"], "availability_status": "unavailable",
+             "availability_incident_id": {"$exists": False}},
+            {"$set": {"availability_incident_id": new_incident_id,
+                       "availability_checked_at": checked_at,
+                       "availability_detail": str(detail)[:500],
+                       "unavailable_admin_alerted": False}},
+        )
+        previous = channels_col.find_one({"_id": channel["_id"]}) or {}
+        incident_id = previous.get("availability_incident_id") or new_incident_id
     channel.update({"availability_status": "unavailable", "availability_incident_id": incident_id})
 
-    if not was_unavailable or not previous.get("unavailable_admin_alerted"):
-        admin_id = int(channel.get("admin_id") or ADMIN_ID)
-        markup = InlineKeyboardMarkup()
-        markup.add(InlineKeyboardButton("➕ Add Backup", callback_data=f"chreplace_{channel_id}"))
-        try:
-            bot.send_message(
-                admin_id,
-                f"Channel unavailable\n\n{_minimal_message_text(channel.get('name') or 'Unnamed')} "
-                f"({channel_id}) cannot currently be accessed by the bot.\n"
-                "Please check its Telegram status or add a backup chat.\n\n"
-                f"Telegram response: {_minimal_message_text(str(detail)[:300])}",
-                reply_markup=markup,
-            )
-            channels_col.update_one({"_id": channel["_id"]}, {"$set": {"unavailable_admin_alerted": True}})
-        except Exception as e:
-            print(f"[channel_health] couldn't alert admin for {channel_id}: {e}", flush=True)
+    try:
+        claim = channels_col.update_one(
+            {"_id": channel["_id"], "availability_incident_id": incident_id,
+             "unavailable_admin_alerted": {"$ne": True},
+             "$or": [
+                 {"unavailable_admin_alert_claim.token": {"$exists": False}},
+                 {"unavailable_admin_alert_claim.token": {"$ne": incident_id}},
+                 {"unavailable_admin_alert_claim.claimed_at": {"$lt": checked_at - timedelta(minutes=15)}},
+             ]},
+            {"$set": {"unavailable_admin_alert_claim.token": incident_id,
+                       "unavailable_admin_alert_claim.claimed_at": checked_at}},
+        )
+        if claim.modified_count:
+            admin_id = int(channel.get("admin_id") or ADMIN_ID)
+            markup = InlineKeyboardMarkup()
+            markup.add(InlineKeyboardButton("➕ Add Backup", callback_data=f"chreplace_{channel_id}"))
+            try:
+                bot.send_message(
+                    admin_id,
+                    f"Channel unavailable\n\n{_minimal_message_text(channel.get('name') or 'Unnamed')} "
+                    f"({channel_id}) cannot currently be accessed by the bot.\n"
+                    "Please check its Telegram status or add a backup chat.\n\n"
+                    f"Telegram response: {_minimal_message_text(str(detail)[:300])}",
+                    reply_markup=markup,
+                    vanish_delay=None,
+                )
+                channels_col.update_one(
+                    {"_id": channel["_id"], "unavailable_admin_alert_claim.token": incident_id},
+                    {"$set": {"unavailable_admin_alerted": True},
+                     "$unset": {"unavailable_admin_alert_claim": ""}},
+                )
+            except Exception as e:
+                channels_col.update_one(
+                    {"_id": channel["_id"], "unavailable_admin_alert_claim.token": incident_id},
+                    {"$unset": {"unavailable_admin_alert_claim": ""}},
+                )
+                print(f"[channel_health] couldn't alert admin for {channel_id}: {e}", flush=True)
+    except Exception as e:
+        print(f"[channel_health] couldn't claim admin alert for {channel_id}: {e}", flush=True)
 
     _send_channel_unavailable_notices(channel)
 
@@ -4950,16 +5090,34 @@ def _send_backup_available_notices(channel_id):
             except Exception as e:
                 print(f"[channel_health] couldn't migrate {label} from {old_id}: {e}", flush=True)
     now = datetime.now().timestamp()
-    pending = [sub for sub in users_col.find({"channel_id": {"$in": _channel_id_values(channel_id)}})
-               if is_active_subscription(sub, now) and sub.get("backup_notice_sent_for") != int(channel_id)]
+    pending = _unique_active_subscriptions(channel_id)
+    if pending is None:
+        return 0, 1
+    already_notified = _subscription_notice_recipients(channel_id, "backup_notice_sent_for", int(channel_id))
+    if already_notified is None:
+        return 0, 1
     sent = failed = 0
-    for sub in pending:
+    for user_id, sub in pending.items():
+        if user_id in already_notified:
+            continue
         try:
-            user_id = int(sub["user_id"])
+            claimed, user_query = _claim_subscription_notice(
+                channel_id, user_id, "backup_notice_claim", "backup_notice_sent_for", int(channel_id),
+            )
+        except Exception as e:
+            failed += 1
+            print(f"[channel_health] couldn't claim backup notice for user {user_id}: {e}", flush=True)
+            continue
+        if not claimed:
+            continue
+        invite = None
+        try:
             expiry = None if sub.get("lifetime") else sub.get("expiry")
+            if isinstance(expiry, datetime):
+                expiry = expiry.timestamp()
             invite = bot.create_chat_invite_link(
                 int(channel_id), member_limit=1,
-                expire_date=int(expiry) if expiry else None,
+                expire_date=int(float(expiry)) if expiry is not None else None,
             )
             markup = InlineKeyboardMarkup()
             markup.add(InlineKeyboardButton("Join Backup Group", url=invite.invite_link))
@@ -4969,12 +5127,28 @@ def _send_backup_available_notices(channel_id):
                 f"A backup for {_minimal_message_text(channel.get('name') or 'your group/channel')} is now available. "
                 "Use the button below to join.",
                 reply_markup=markup,
+                vanish_delay=None,
             )
-            users_col.update_one({"_id": sub["_id"]}, {"$set": {"backup_notice_sent_for": int(channel_id)}})
+            users_col.update_many(
+                {**user_query, "backup_notice_claim.token": int(channel_id)},
+                {"$set": {"backup_notice_sent_for": int(channel_id)}, "$unset": {"backup_notice_claim": ""}},
+            )
             sent += 1
         except Exception as e:
+            try:
+                users_col.update_many(
+                    {**user_query, "backup_notice_claim.token": int(channel_id)},
+                    {"$unset": {"backup_notice_claim": ""}},
+                )
+            except Exception:
+                pass
+            if invite:
+                try:
+                    bot.revoke_chat_invite_link(int(channel_id), invite.invite_link)
+                except Exception:
+                    pass
             failed += 1
-            print(f"[channel_health] couldn't send backup access to {sub.get('user_id')}: {e}", flush=True)
+            print(f"[channel_health] couldn't send backup access to {user_id}: {e}", flush=True)
     return sent, failed
 
 def _kick_from_group(chat_id, user_id):
