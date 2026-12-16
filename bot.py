@@ -21,7 +21,7 @@ try:
 except ImportError:
     qrcode = None
 from PIL import Image, ImageDraw, ImageFont, ImageFilter
-from telebot.types import InlineKeyboardMarkup, InlineKeyboardButton, BotCommand, BotCommandScopeChat, BotCommandScopeDefault, BotCommandScopeChatAdministrators, InputFile, InputMediaPhoto, InputMediaVideo, InputMediaAudio, InputMediaDocument
+from telebot.types import InlineKeyboardMarkup, InlineKeyboardButton, ReplyKeyboardMarkup, ReplyKeyboardRemove, KeyboardButton, BotCommand, BotCommandScopeChat, BotCommandScopeDefault, BotCommandScopeChatAdministrators, InputFile, InputMediaPhoto, InputMediaVideo, InputMediaAudio, InputMediaDocument
 try:
     from telebot.types import (
         InputRichMessage, InputRichMessageMedia, ReplyParameters,
@@ -7543,34 +7543,56 @@ def cb_replace_managed_channel(call):
         bot.answer_callback_query(call.id, "Channel not found.")
         return
     bot.answer_callback_query(call.id)
-    prompt = bot.send_message(
-        call.message.chat.id,
+    prompt = _send_managed_backup_prompt(call.message.chat.id)
+    bot.register_next_step_handler(prompt, _save_managed_channel_replacement, old_id, call.from_user.id)
+
+
+def _send_managed_backup_prompt(chat_id, message=""):
+    markup = ReplyKeyboardMarkup(resize_keyboard=True, one_time_keyboard=True)
+    markup.add(KeyboardButton("Cancel"))
+    text = (
+        f"{message}\n\n" if message else ""
+    ) + (
         "Send the backup group/channel ID. It should look like <code>-1001234567890</code>.\n\n"
         "Add this bot as an administrator in the backup chat first, with permission to invite users. "
-        "The current channel will stay unchanged until the backup is verified.",
-        parse_mode="HTML",
+        "The current channel will stay unchanged until the backup is verified."
     )
-    bot.register_next_step_handler(prompt, _save_managed_channel_replacement, old_id, call.from_user.id)
+    return bot.send_message(chat_id, text, parse_mode="HTML", reply_markup=markup)
+
+
+def _finish_managed_backup_prompt(chat_id, text):
+    bot.send_message(chat_id, text, reply_markup=ReplyKeyboardRemove())
 
 
 def _save_managed_channel_replacement(message, old_id, expected_admin_id):
     if not message.from_user or not is_admin_user_id(message.from_user.id) or int(message.from_user.id) != int(expected_admin_id):
         return
     raw_id = (message.text or "").strip()
+    if raw_id.lower() in ("cancel", "/cancel"):
+        _finish_managed_backup_prompt(message.chat.id, "Backup replacement cancelled. The current channel is unchanged.")
+        return
     if not re.fullmatch(r"-100\d{5,}", raw_id):
-        retry = bot.send_message(message.chat.id, "That ID format is invalid. Send a numeric ID beginning with <code>-100</code>.", parse_mode="HTML")
+        retry = _send_managed_backup_prompt(
+            message.chat.id,
+            "That ID format is invalid. Send a numeric ID beginning with <code>-100</code>, or tap Cancel.",
+        )
         bot.register_next_step_handler(retry, _save_managed_channel_replacement, old_id, expected_admin_id)
         return
     new_id = int(raw_id)
     if new_id == int(old_id):
-        send_admin_reply("This is already the current chat ID. Send a different backup ID.", admin_user_id=expected_admin_id)
+        retry = _send_managed_backup_prompt(message.chat.id, "This is already the current chat ID. Send a different backup ID, or tap Cancel.")
+        bot.register_next_step_handler(retry, _save_managed_channel_replacement, old_id, expected_admin_id)
         return
     channel = channels_col.find_one({"channel_id": int(old_id)})
     if not channel:
-        send_admin_reply("The managed channel no longer exists.", admin_user_id=expected_admin_id)
+        _finish_managed_backup_prompt(message.chat.id, "The managed channel no longer exists. Backup replacement cancelled.")
         return
     if channels_col.find_one({"channel_id": new_id}):
-        send_admin_reply("That chat ID is already listed as a separate channel. Remove or choose another backup chat first.", admin_user_id=expected_admin_id)
+        retry = _send_managed_backup_prompt(
+            message.chat.id,
+            "That chat ID is already listed as a separate channel. Choose another backup ID, or tap Cancel.",
+        )
+        bot.register_next_step_handler(retry, _save_managed_channel_replacement, old_id, expected_admin_id)
         return
 
     try:
@@ -7590,17 +7612,18 @@ def _save_managed_channel_replacement(message, old_id, expected_admin_id):
         except Exception as revoke_error:
             print(f"[channel_health] couldn't revoke verification invite for {new_id}: {revoke_error}", flush=True)
     except Exception as e:
-        send_admin_reply(
-            f"❌ Backup not applied. {escape(str(e))}\n\nCheck the ID and make sure the bot is an administrator with Invite Users permission.",
-            parse_mode="HTML", admin_user_id=expected_admin_id,
+        retry = _send_managed_backup_prompt(
+            message.chat.id,
+            f"❌ Backup not applied. {escape(str(e))} Check the ID and bot permissions, then try again or tap Cancel.",
         )
+        bot.register_next_step_handler(retry, _save_managed_channel_replacement, old_id, expected_admin_id)
         return
 
     now = datetime.now()
     old_values = _channel_id_values(old_id)
     active_subs = _active_channel_subscriptions(old_id)
     if active_subs is None:
-        send_admin_reply("❌ I couldn't read the active subscriptions, so the replacement was not applied. Please retry shortly.", admin_user_id=expected_admin_id)
+        _finish_managed_backup_prompt(message.chat.id, "❌ I couldn't read the active subscriptions, so the replacement was not applied. Please retry later.")
         return
     replacement_set = {
         "channel_id": new_id,
@@ -7622,7 +7645,7 @@ def _save_managed_channel_replacement(message, old_id, expected_admin_id):
         "$unset": replacement_unset,
     })
     if not channel_update.modified_count:
-        send_admin_reply("❌ The channel could not be updated. No subscriber records were changed.", admin_user_id=expected_admin_id)
+        _finish_managed_backup_prompt(message.chat.id, "❌ The channel could not be updated. No subscriber records were changed.")
         return
 
     moved = 0
@@ -7646,6 +7669,10 @@ def _save_managed_channel_replacement(message, old_id, expected_admin_id):
         + (f"\nNotices needing retry: {failed}" if failed else ""),
         parse_mode="HTML", admin_user_id=expected_admin_id,
     )
+    try:
+        bot.send_message(message.chat.id, "Backup replacement complete.", reply_markup=ReplyKeyboardRemove())
+    except Exception:
+        pass
 
 
 @bot.callback_query_handler(func=lambda call: call.data.startswith("chbackup_retry_"))
