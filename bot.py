@@ -2200,7 +2200,7 @@ def _rich_html_with_keyboard(text, markup):
     working. Callers keep their normal inline keyboard as a fallback.
     """
     rich = _build_rich_input(text, markup, parse_mode="HTML")
-    return rich.html if rich else ""
+    return rich.html if rich else None
 
 
 def _is_inline_keyboard_menu(markup):
@@ -2336,7 +2336,12 @@ def send_rich_menu(chat_id, text, reply_markup=None, delay=MENU_VANISH_SECONDS):
         msg = bot.send_message(chat_id, text, reply_markup=reply_markup, parse_mode="HTML")
         schedule_delete(chat_id, msg.message_id, delay)
         return msg
-    rich = InputRichMessage(html=_rich_html_with_keyboard(text, reply_markup))
+    rich_html = _rich_html_with_keyboard(text, reply_markup)
+    if not rich_html:
+        msg = bot.send_message(chat_id, text, reply_markup=reply_markup, parse_mode="HTML")
+        schedule_delete(chat_id, msg.message_id, delay)
+        return msg
+    rich = InputRichMessage(html=rich_html)
     try:
         msg = bot.send_rich_message(chat_id, rich)
     except Exception as exc:
@@ -2352,7 +2357,11 @@ def edit_rich_menu(chat_id, message_id, text, reply_markup=None, message_obj=Non
         edit_menu(chat_id, message_id, text, reply_markup=reply_markup, parse_mode="HTML",
                   delay=delay, message_obj=message_obj)
         return None
-    rich = InputRichMessage(html=_rich_html_with_keyboard(text, reply_markup))
+    rich_html = _rich_html_with_keyboard(text, reply_markup)
+    if not rich_html:
+        return edit_menu(chat_id, message_id, text, reply_markup=reply_markup,
+                         parse_mode="HTML", delay=delay, message_obj=message_obj)
+    rich = InputRichMessage(html=rich_html)
     if message_obj and getattr(message_obj, "photo", None):
         cancel_delete(chat_id, message_id)
         try:
@@ -4736,6 +4745,16 @@ def _style_rich_message(rich_message):
                 pass
 
 
+_RICH_BUTTON_TAG_RE = re.compile(r"</?tg-button(?:-row)?\b[^>]*>", re.IGNORECASE)
+
+
+def _strip_rich_button_tags_from_plain_text(text):
+    """Keep Rich Message button markup out of ordinary Telegram text payloads."""
+    if not isinstance(text, str) or "<tg-button" not in text.lower():
+        return text
+    return _RICH_BUTTON_TAG_RE.sub("", text)
+
+
 def _wrap_message_text_method(method, text_name, positional_index, parse_mode_name="parse_mode",
                               parse_mode_position=None):
     """Style a TeleBot method's text/caption argument without changing its API."""
@@ -4745,6 +4764,10 @@ def _wrap_message_text_method(method, text_name, positional_index, parse_mode_na
 
     def styled_method(*args, **kwargs):
         args = list(args)
+        if text_name in kwargs:
+            kwargs[text_name] = _strip_rich_button_tags_from_plain_text(kwargs[text_name])
+        elif len(args) > positional_index:
+            args[positional_index] = _strip_rich_button_tags_from_plain_text(args[positional_index])
         if kwargs.get("entities") is not None or kwargs.get("caption_entities") is not None:
             return original(*args, **kwargs)
         parse_mode = kwargs.get(parse_mode_name)
