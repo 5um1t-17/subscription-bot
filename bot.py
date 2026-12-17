@@ -4710,9 +4710,17 @@ _PLAIN_TEXT_TOKEN_RE = re.compile(
     r"(?<!\w)/[A-Za-z][A-Za-z0-9_]*(?:@[A-Za-z0-9_]+)?|-100\d{8,}|⁽[^⁾]*⁾(?:˖✧)?",
     re.IGNORECASE,
 )
+_RICH_BUTTON_TAG_RE = re.compile(r"</?tg-button(?:-row)?\b[^>]*>", re.IGNORECASE)
 
 
-def _style_message_text(text, parse_mode=None):
+def _strip_rich_button_tags_from_plain_text(text):
+    """Keep Rich Message button markup out of ordinary Telegram text payloads."""
+    if not isinstance(text, str) or "<tg-button" not in text.lower():
+        return text
+    return _RICH_BUTTON_TAG_RE.sub("", text)
+
+
+def _style_message_text(text, parse_mode=None, preserve_rich_button_tags=False):
     """Apply the same regular sans-serif lettering used on buttons to message copy.
 
     Formatting delimiters, HTML tags/entities, links, code snippets, and compact
@@ -4720,6 +4728,8 @@ def _style_message_text(text, parse_mode=None):
     """
     if not isinstance(text, str) or not text:
         return text
+    if not preserve_rich_button_tags:
+        text = _strip_rich_button_tags_from_plain_text(text)
     mode = getattr(parse_mode, "value", parse_mode)
     token_re = _HTML_TEXT_TOKEN_RE if str(mode or "").lower() == "html" else _PLAIN_TEXT_TOKEN_RE
     pieces = []
@@ -4740,19 +4750,11 @@ def _style_rich_message(rich_message):
         value = getattr(rich_message, field, None)
         if isinstance(value, str) and value:
             try:
-                setattr(rich_message, field, _style_message_text(value, mode))
+                setattr(rich_message, field, _style_message_text(
+                    value, mode, preserve_rich_button_tags=True,
+                ))
             except Exception:
                 pass
-
-
-_RICH_BUTTON_TAG_RE = re.compile(r"</?tg-button(?:-row)?\b[^>]*>", re.IGNORECASE)
-
-
-def _strip_rich_button_tags_from_plain_text(text):
-    """Keep Rich Message button markup out of ordinary Telegram text payloads."""
-    if not isinstance(text, str) or "<tg-button" not in text.lower():
-        return text
-    return _RICH_BUTTON_TAG_RE.sub("", text)
 
 
 def _wrap_message_text_method(method, text_name, positional_index, parse_mode_name="parse_mode",
