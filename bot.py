@@ -1804,12 +1804,9 @@ CLEANUP_PAYMENTS_DAYS = 180   # keep itemized payment logs for 6 months; lifetim
 CLEANUP_SEENUSERS_DAYS = 90   # drop "seen user" tracking for people inactive 90+ days (only affects /broadcast reach)
 
 # --- AUTO-VANISH SYSTEM ---
-# Rule: messages sent directly in reply to a typed command (/start, /channels, /stats, etc.)
-# are NEVER auto-deleted. Only menus reached by tapping an inline button (browsing channels,
-# picking a plan, admin edit menus, etc.) get scheduled for deletion if left untouched.
-# Prompts that are waiting on a text/photo reply (register_next_step_handler) are ALSO never
-# auto-deleted, even if they were reached via a button tap, since deleting them mid-flow would
-# make the admin/user lose the instructions they still need to complete the action.
+# Ordinary command replies and button-driven menus auto-delete on their configured timers.
+# Prompts awaiting a text/photo reply (register_next_step_handler) are kept visible until
+# the recipient responds or cancels, including prompts opened from inline buttons.
 MENU_VANISH_SECONDS = 90        # 90 seconds of inactivity on a button-driven menu
 COMMAND_VANISH_SECONDS = 90     # how long a /command reply or any regular bot message stays visible
 PAYMENT_VANISH_SECONDS = 120    # 2 minutes for the QR code AFTER 'I Have Paid' is clicked (so user can come back)
@@ -2396,12 +2393,15 @@ def send_prompt(chat_id, text, reply_markup=None, parse_mode=None):
     because the person still needs to read it to complete their reply."""
     if chat_id == ADMIN_ID:
         chat_id = current_admin_id()
-    return bot.send_message(chat_id, text, reply_markup=reply_markup, parse_mode=parse_mode)
+    return bot.send_message(
+        chat_id, text, reply_markup=reply_markup, parse_mode=parse_mode,
+        vanish_delay=None,
+    )
 
 def send_admin_reply(text, parse_mode=None, reply_markup=None, delay=ADMIN_REPLY_VANISH_SECONDS,
                      admin_user_id=None):
     """Send a confirmation or error reply to the admin that auto-deletes after `delay` seconds
-    (default 20 s). Used for one-shot result messages like '✅ Price updated' or '❌ Invalid format'
+    (default 90 s). Used for one-shot result messages like '✅ Price updated' or '❌ Invalid format'
     so the admin chat stays clean without the admin having to manually dismiss anything."""
     admin_chat_id = admin_user_id or current_admin_id()
     if not admin_chat_id:
@@ -2414,7 +2414,7 @@ def _safe_reply(message, text, parse_mode=None, delay=COMMAND_VANISH_SECONDS):
     """reply_to works in supergroups, but plain channels don't support message
     replies — there it silently fails and the admin sees nothing. Fall back to
     sending a regular message in that case. The reply auto-vanishes after
-    `delay` seconds (default 20 s), keeping group/channel chat clean.
+    `delay` seconds (default 90 s), keeping group/channel chat clean.
     If a Markdown-formatted message is rejected by Telegram (e.g. an unescaped
     character in a user's name breaks entity parsing), it is re-sent as plain
     text instead of being silently dropped."""
@@ -7599,7 +7599,10 @@ def _send_managed_backup_prompt(chat_id, message=""):
         "Add this bot as an administrator in the backup chat first, with permission to invite users. "
         "The current channel will stay unchanged until the backup is verified."
     )
-    return bot.send_message(chat_id, text, parse_mode="HTML", reply_markup=markup)
+    return bot.send_message(
+        chat_id, text, parse_mode="HTML", reply_markup=markup,
+        vanish_delay=None,
+    )
 
 
 def _finish_managed_backup_prompt(chat_id, text):
@@ -9021,11 +9024,10 @@ def cout_paid_handler(call):
     # can still scan it if they need to go back and complete the payment.
     schedule_delete(call.message.chat.id, call.message.message_id, PAYMENT_VANISH_SECONDS)
 
-    # Awaiting the screenshot -> auto-vanish after 60 seconds
+    # Keep the screenshot prompt visible until the user responds or cancels.
     msg = send_prompt(call.message.chat.id,
         "📸 Drop your payment receipt screenshot now.\n\n"
         "If you tapped 'I Have Paid' by mistake, type /cancel.")
-    schedule_delete(call.message.chat.id, msg.message_id, DEFAULT_VANISH_SECONDS)
     bot.register_next_step_handler(msg, receive_cart_screenshot, token)
 
 def receive_cart_screenshot(message, token):
@@ -9042,7 +9044,6 @@ def receive_cart_screenshot(message, token):
         msg = send_prompt(message.chat.id,
             "❌ That doesn't look like a photo. Send a screenshot image of your payment receipt.\n\n"
             "If you tapped 'I Have Paid' by mistake, type /cancel.")
-        schedule_delete(message.chat.id, msg.message_id, DEFAULT_VANISH_SECONDS)
         bot.register_next_step_handler(msg, receive_cart_screenshot, token)
         return
 
