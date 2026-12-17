@@ -2398,6 +2398,31 @@ def send_prompt(chat_id, text, reply_markup=None, parse_mode=None):
         vanish_delay=None,
     )
 
+
+_register_next_step_handler_original = bot.register_next_step_handler
+
+
+def _register_next_step_handler_with_prompt_cleanup(message, callback, *args, **kwargs):
+    """Keep a reply prompt until the next-step response arrives, then remove it."""
+    prompt_chat_id = message.chat.id
+    prompt_message_id = message.message_id
+
+    def _handle_reply_and_remove_prompt(reply, *callback_args, **callback_kwargs):
+        cancel_delete(prompt_chat_id, prompt_message_id)
+        try:
+            bot.delete_message(prompt_chat_id, prompt_message_id)
+        except Exception:
+            pass
+        return callback(reply, *callback_args, **callback_kwargs)
+
+    return _register_next_step_handler_original(
+        message, _handle_reply_and_remove_prompt, *args, **kwargs,
+    )
+
+
+bot.register_next_step_handler = _register_next_step_handler_with_prompt_cleanup
+
+
 def send_admin_reply(text, parse_mode=None, reply_markup=None, delay=ADMIN_REPLY_VANISH_SECONDS,
                      admin_user_id=None):
     """Send a confirmation or error reply to the admin that auto-deletes after `delay` seconds
