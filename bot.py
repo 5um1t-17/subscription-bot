@@ -2331,23 +2331,22 @@ bot.send_video = lambda chat_id, video, *args, **kwargs: _send_media_with_rich_b
 bot.reply_to = _rich_reply_to
 bot.edit_message_text = _edit_text_with_rich_buttons
 
-def send_rich_menu(chat_id, text, reply_markup=None, delay=MENU_VANISH_SECONDS):
+def send_rich_menu(chat_id, text, reply_markup=None, delay=MENU_VANISH_SECONDS, parse_mode="HTML"):
     """Send a rich menu and retain its normal inline-keyboard fallback."""
     if InputRichMessage is None or not callable(getattr(bot, "send_rich_message", None)):
-        msg = bot.send_message(chat_id, text, reply_markup=reply_markup, parse_mode="HTML")
+        msg = bot.send_message(chat_id, text, reply_markup=reply_markup, parse_mode=parse_mode)
         schedule_delete(chat_id, msg.message_id, delay)
         return msg
-    rich_html = _rich_html_with_keyboard(text, reply_markup)
-    if not rich_html:
-        msg = bot.send_message(chat_id, text, reply_markup=reply_markup, parse_mode="HTML")
+    rich = _build_rich_input(text, reply_markup, parse_mode=parse_mode)
+    if not rich:
+        msg = bot.send_message(chat_id, text, reply_markup=reply_markup, parse_mode=parse_mode)
         schedule_delete(chat_id, msg.message_id, delay)
         return msg
-    rich = InputRichMessage(html=rich_html)
     try:
         msg = bot.send_rich_message(chat_id, rich)
     except Exception as exc:
         print(f"[rich_menu] rich send failed, using inline keyboard: {exc}")
-        msg = bot.send_message(chat_id, text, reply_markup=reply_markup, parse_mode="HTML")
+        msg = bot.send_message(chat_id, text, reply_markup=reply_markup, parse_mode=parse_mode)
     schedule_delete(chat_id, msg.message_id, delay)
     return msg
 
@@ -5768,6 +5767,7 @@ def _build_message_test_demo_samples(target_id):
             label,
             _build_expiry_reminder_message(demo_name, seconds, is_trial=trial, is_weekly=weekly),
             demo_button("🔄 Renew Now", "success"),
+            "Markdown",
         ))
     samples.append(("Plan expired", _build_expired_subscription_message(), demo_button("🔄 Re-join / Renew", "success")))
     samples.append(("Subscription revoked", _build_revocation_message(), demo_button("📞 Contact Admin")))
@@ -5775,6 +5775,7 @@ def _build_message_test_demo_samples(target_id):
         "Come-back reminder",
         _build_winback_message(demo_name),
         demo_button("🔄 Come Back", "success"),
+        "Markdown",
     ))
     samples.append((
         "Unavailable group apology",
@@ -5790,6 +5791,7 @@ def _build_message_test_demo_samples(target_id):
         "Group restored from waitlist",
         _build_waitlist_available_notice(demo_name),
         demo_button("😍 View Channel", "success"),
+        "Markdown",
     ))
     paid_example = {"name": demo_name, "is_free": False}
     free_example = {"name": demo_name, "is_free": True}
@@ -5840,11 +5842,13 @@ def _build_message_test_demo_samples(target_id):
             "⚠️ Access expires according to each plan (unless marked Lifetime).\n\nTap below to join:",
         ),
         demo_button("🔗 Join Now", "success"),
+        "Markdown",
     ))
     samples.append((
         "Offer payment approved",
         _build_payment_approved_message("🥳 *Offer Payment Approved!*", approved_lines, "Tap below to join:"),
         demo_button("🔗 Join Now", "success"),
+        "Markdown",
     ))
     samples.append(("Payment rejected", _build_payment_rejected_message(), demo_button("📞 Contact Admin")))
     samples.append(("Offer payment rejected", _build_payment_rejected_message(is_offer=True), demo_button("📞 Contact Admin")))
@@ -5924,10 +5928,15 @@ def _send_message_test_demo(chat_id, message_id=None):
                 parse_mode="HTML", vanish_delay=None,
             )
             time.sleep(1.05)
-            for index, (label, text, markup) in enumerate(samples, start=1):
+            for index, sample in enumerate(samples, start=1):
+                label, text, markup = sample[:3]
+                parse_mode = sample[3] if len(sample) > 3 else "HTML"
                 safe_markup = _demo_safe_markup(markup)
-                demo_text = f"<i>DEMO {index} · {escape(label)}</i>\n\n{text or ''}"
-                send_rich_menu(target_id, demo_text, reply_markup=safe_markup, delay=None)
+                if parse_mode == "Markdown":
+                    demo_text = f"*DEMO {index} · {label}*\n\n{text or ''}"
+                else:
+                    demo_text = f"<i>DEMO {index} · {escape(label)}</i>\n\n{text or ''}"
+                send_rich_menu(target_id, demo_text, reply_markup=safe_markup, delay=None, parse_mode=parse_mode)
                 time.sleep(1.05)
             bot.send_message(target_id, "✅ Demo run complete. Reply to any demo screen with your feedback.", vanish_delay=None)
             bot.send_message(chat_id, f"✅ Demo run sent to tester ({len(samples)} sample screens).", vanish_delay=None)
