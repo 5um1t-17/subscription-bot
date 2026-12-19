@@ -3667,6 +3667,14 @@ def bundle_nav_noop(call):
 
 
 def _render_user_bundles(chat_id, message_id=None):
+    text, markup = _build_user_bundle_list()
+    if message_id:
+        edit_menu(chat_id, message_id, text, reply_markup=markup, parse_mode="HTML")
+    else:
+        bot.send_message(chat_id, text, reply_markup=markup, parse_mode="HTML")
+
+
+def _build_user_bundle_list():
     bundles = list(offer_bundles_col.find({"admin_id": ADMIN_ID, "enabled": True}).sort("created_at", 1))
     markup = InlineKeyboardMarkup()
     for bundle in bundles:
@@ -3678,10 +3686,7 @@ def _render_user_bundles(chat_id, message_id=None):
     text = "🎉 <b>Offers</b>\n\nEach offer has a fixed price and includes the channels shown below."
     if not bundles:
         text = "No offers available right now."
-    if message_id:
-        edit_menu(chat_id, message_id, text, reply_markup=markup, parse_mode="HTML")
-    else:
-        bot.send_message(chat_id, text, reply_markup=markup, parse_mode="HTML")
+    return text, markup
 
 def _bundle_detail_chunks(bundle, channels, limit=3500):
     """Build Telegram-safe text pages for offer details and included channel names."""
@@ -4771,13 +4776,10 @@ def _sanitize_plain_telegram_payload(value, field_name=None):
 _MESSAGE_TEST_SETTING_ID = "outgoing_message_test_user"
 _message_test_target_lock = RLock()
 _message_test_target_user_id = None
-_message_test_active = False
-_message_test_copy_queue = Queue()
 try:
     _saved_message_test_target = settings_col.find_one({"_id": _MESSAGE_TEST_SETTING_ID}) or {}
     _saved_target_id = int(_saved_message_test_target["user_id"])
     _message_test_target_user_id = _saved_target_id if _saved_target_id > 0 else None
-    _message_test_active = bool(_message_test_target_user_id and _saved_message_test_target.get("enabled"))
 except (KeyError, TypeError, ValueError):
     _message_test_target_user_id = None
 except Exception as e:
@@ -4789,94 +4791,13 @@ def _get_message_test_target_user_id():
         return _message_test_target_user_id
 
 
-def _is_message_test_active():
-    with _message_test_target_lock:
-        return bool(_message_test_active and _message_test_target_user_id)
-
-
 def _set_message_test_target_user_id(user_id):
-    global _message_test_target_user_id, _message_test_active
     try:
         parsed_id = int(user_id) if user_id else None
     except (TypeError, ValueError):
         parsed_id = None
     with _message_test_target_lock:
         _message_test_target_user_id = parsed_id if parsed_id and parsed_id > 0 else None
-        _message_test_active = False
-
-
-def _set_message_test_active(active):
-    global _message_test_active
-    with _message_test_target_lock:
-        _message_test_active = bool(active and _message_test_target_user_id)
-
-
-def _queue_message_test_copies(token, method_name, params, result):
-    """Queue copies of bot messages sent to users for the configured tester."""
-    target_user_id = _get_message_test_target_user_id()
-    method_name = str(method_name or "")
-    if not target_user_id or not _is_message_test_active() or not method_name.lower().startswith("send"):
-        return
-    if not isinstance(params, dict) or params.get("protect_content"):
-        return
-    try:
-        source_chat_id = int(params.get("chat_id"))
-    except (TypeError, ValueError):
-        return
-    # Test only private user-facing sends. Admin reports and group/channel posts
-    # are excluded, and a copy sent to the tester is never copied again.
-    if source_chat_id <= 0 or source_chat_id == target_user_id or is_admin_user_id(source_chat_id):
-        return
-    messages = result if isinstance(result, list) else [result]
-    reply_markup = params.get("reply_markup")
-    for message in messages:
-        if not isinstance(message, dict) or not message.get("message_id"):
-            continue
-        _message_test_copy_queue.put((
-            token, target_user_id, source_chat_id, int(message["message_id"]), reply_markup,
-        ))
-
-
-def _message_test_copy_worker():
-    while True:
-        job = _message_test_copy_queue.get()
-        try:
-            token, target_user_id, source_chat_id, message_id, reply_markup = job
-            if (
-                _get_message_test_target_user_id() != target_user_id
-                or not _is_message_test_active()
-            ):
-                continue
-            copy_params = {
-                "chat_id": target_user_id,
-                "from_chat_id": source_chat_id,
-                "message_id": message_id,
-                "disable_notification": True,
-            }
-            if reply_markup is not None:
-                copy_params["reply_markup"] = reply_markup
-            for attempt in range(3):
-                try:
-                    _original_telegram_make_request(
-                        token, "copyMessage", method="post", params=copy_params,
-                    )
-                    break
-                except telebot.apihelper.ApiTelegramException as e:
-                    if e.error_code == 429 and attempt < 2:
-                        _sleep_retry_after(e)
-                        continue
-                    # A tester-copy failure must never fail the original user send.
-                    print(f"[message-test] couldn't copy {source_chat_id}/{message_id}: {e}", flush=True)
-                    break
-                except Exception as e:
-                    print(f"[message-test] couldn't copy {source_chat_id}/{message_id}: {e}", flush=True)
-                    break
-        finally:
-            _message_test_copy_queue.task_done()
-        time.sleep(1.05)
-
-
-Thread(target=_message_test_copy_worker, daemon=True).start()
 
 
 _original_telegram_make_request = telebot.apihelper._make_request
@@ -4891,12 +4812,7 @@ def _make_request_without_raw_rich_button_tags(token, method_name, method='get',
     """
     if isinstance(params, dict):
         params = _sanitize_plain_telegram_payload(params)
-    result = _original_telegram_make_request(token, method_name, method=method, params=params, files=files)
-    try:
-        _queue_message_test_copies(token, method_name, params, result)
-    except Exception as e:
-        print(f"[message-test] couldn't queue tester copy: {e}", flush=True)
-    return result
+    return _original_telegram_make_request(token, method_name, method=method, params=params, files=files)
 
 
 telebot.apihelper._make_request = _make_request_without_raw_rich_button_tags
@@ -5608,12 +5524,7 @@ def _show_message_test_menu(chat_id, message_id=None):
         username = target.get("username")
         who = f"@{escape(str(username))}" if username else str(target_id)
         status = f"✅ Configured tester: {who} (<code>{target_id}</code>)"
-        if _is_message_test_active():
-            status += "\n🟢 Testing is running"
-            markup.add(InlineKeyboardButton("⏹ Stop Testing", callback_data="admin_mtest_stop"))
-        else:
-            status += "\n⚪ Testing is off"
-            markup.add(InlineKeyboardButton("▶️ Start Testing", callback_data="admin_mtest_start"))
+        markup.add(InlineKeyboardButton("📨 Send Demo Messages", callback_data="admin_mtest_demo"))
         markup.add(InlineKeyboardButton("🔄 Change Tester", callback_data="admin_mtest_set"))
         markup.add(InlineKeyboardButton("🗑 Remove Tester", callback_data="admin_mtest_disable"))
     else:
@@ -5623,12 +5534,11 @@ def _show_message_test_menu(chat_id, message_id=None):
     text = (
         "🧪 <b>Message Tester</b>\n\n"
         f"{status}\n\n"
-        "After you tap Start Testing, the tester receives copies of future bot messages sent to private users. "
-        "Admin-chat and group/channel messages are excluded. Copies can include personalized "
-        "subscription or payment notices, so choose a trusted tester. Reply to any copied message with feedback "
-        "and I will forward it to the admin. High-volume sends may "
-        "arrive in a queue and remain in the tester chat until deleted. Stopping ends future "
-        "copies only, and previous copies remain in that chat. The tester must have started this bot first."
+        "Tap <b>Send Demo Messages</b> to run a one-time preview of the bot's current user screens, built with "
+        "the same message builders used in normal flows. It uses the configured groups, trials, prices, and button styles. "
+        "Demo buttons are disabled, so they cannot start a purchase or claim a trial. Reply to any demo message with "
+        "feedback and I will forward it to the admin. No messages sent to other users are copied. "
+        "The tester must have started this bot first."
     )
     if message_id:
         edit_menu(chat_id, message_id, text, reply_markup=markup, parse_mode="HTML", delay=None)
@@ -5646,7 +5556,7 @@ def _prompt_message_test_user(chat_id, message_id=None):
     prompt = send_prompt(
         chat_id,
         "Send the testing user's numeric Telegram ID or `@username`. They must open this bot and press Start first.\n\n"
-        "The tester will receive copies of future private user-facing bot messages. Send /cancel to stop.",
+        "They will receive demo messages only when you run a demo. Send /cancel to stop.",
         parse_mode="Markdown",
     )
     bot.register_next_step_handler(prompt, _save_message_test_user)
@@ -5688,10 +5598,9 @@ def _save_message_test_user(message):
             {"_id": _MESSAGE_TEST_SETTING_ID},
             {"$set": {
                 "user_id": tester_id,
-                "enabled": False,
                 "updated_by": current_admin_id(),
                 "updated_at": datetime.now(),
-            }},
+            }, "$unset": {"enabled": ""}},
             upsert=True,
         )
         _set_message_test_target_user_id(tester_id)
@@ -5704,8 +5613,8 @@ def _save_message_test_user(message):
     try:
         bot.send_message(
             tester_id,
-            "🧪 You are configured as the bot's tester. The admin must tap Start Testing before copies arrive. "
-            "While testing is active, reply directly to any copied message with feedback and I will send it to the admin.",
+            "🧪 You are configured to receive bot demos. When the admin sends a demo run, reply to any demo message "
+            "with feedback and I will forward it to the admin. No other users' messages are copied here.",
             vanish_delay=None,
         )
     except Exception as e:
@@ -5729,51 +5638,141 @@ def _disable_message_test_user(chat_id, message_id=None):
         send_admin_reply("❌ Couldn't disable message testing.")
         return
     _set_message_test_target_user_id(None)
-    _set_message_test_active(False)
-    send_admin_reply("✅ Message-test copies disabled.")
+    send_admin_reply("✅ Message tester removed.")
     _show_message_test_menu(chat_id, message_id)
 
 
-def _set_message_test_session(chat_id, message_id, active):
+def _demo_safe_markup(markup):
+    """Copy production button labels/styles while making callback buttons inert in demos."""
+    if not markup:
+        return None
+    safe = InlineKeyboardMarkup()
+    try:
+        for row in markup.keyboard:
+            buttons = []
+            for button in row:
+                style = getattr(button, "style", None)
+                rich_style = getattr(button, "_rich_style_override", None)
+                if getattr(button, "url", None):
+                    clone = InlineKeyboardButton(button.text, url=button.url, style=style)
+                elif getattr(button, "callback_data", None):
+                    clone = InlineKeyboardButton(button.text, callback_data="message_test_demo_noop", style=style)
+                else:
+                    continue
+                if rich_style:
+                    clone._rich_style_override = rich_style
+                buttons.append(clone)
+            if buttons:
+                safe.row(*buttons)
+    except Exception as e:
+        print(f"[message-test] couldn't prepare safe demo buttons: {e}", flush=True)
+        return None
+    return safe
+
+
+def _build_message_test_demo_samples(target_id):
+    """Build a representative demo pack using the same builders as live user flows."""
+    samples = []
+    tester = _message_test_user_details(target_id)
+    main_text, main_markup = build_main_menu(
+        username=tester.get("username"), user_id=target_id,
+        first_name=tester.get("first_name"),
+    )
+    samples.append(("Welcome and home menu", main_text, main_markup))
+
+    offer_text, offer_markup = _build_user_bundle_list()
+    samples.append(("Offers list", offer_text, offer_markup))
+    try:
+        for bundle in offer_bundles_col.find({"admin_id": ADMIN_ID, "enabled": True}).sort("created_at", 1):
+            included_channels = _bundle_channels(bundle)
+            chunks = _bundle_detail_chunks(bundle, included_channels)
+            bundle_markup = InlineKeyboardMarkup()
+            bundle_markup.add(
+                InlineKeyboardButton("✅ 𝙂𝙀𝙏 𝙊𝙁𝙁𝙀𝙍", callback_data=f"obcheckout_{bundle['bundle_id']}"),
+                InlineKeyboardButton("⬅️ 𝘽𝘼𝘾𝙆", callback_data="main_obundles"),
+            )
+            bundle_markup.add(InlineKeyboardButton("𝗛𝗼𝗺𝗲", callback_data="main_menu_back"))
+            bundle_markup.add(InlineKeyboardButton("✖️ Close", callback_data="ui_close"))
+            for index, chunk in enumerate(chunks):
+                samples.append((
+                    f"Offer details · {bundle.get('title', 'Offer')} · page {index + 1}",
+                    chunk,
+                    bundle_markup if index == len(chunks) - 1 else None,
+                ))
+    except Exception as e:
+        print(f"[message-test] couldn't build offer demos: {e}", flush=True)
+
+    demo_user_id = -max(1, int(time.time()))
+    user_carts[demo_user_id] = []
+    try:
+        channel_text, channel_markup = build_channel_list(demo_user_id, back_to_menu=True)
+        if channel_text and channel_markup:
+            samples.append(("Premium group list", channel_text, channel_markup))
+        channels = get_sorted_channels(ADMIN_ID, include_free=False)
+        for channel in channels:
+            plan_text, plan_markup = _build_plan_selection(channel, demo_user_id)
+            samples.append((f"Plans and trials · {channel.get('name', 'Group')}", plan_text, plan_markup))
+
+        free_text, free_markup = build_free_group_list(demo_user_id)
+        if free_text and free_markup:
+            samples.append(("Free group list", free_text, free_markup))
+        for channel in get_free_channels(ADMIN_ID):
+            join_text, join_markup = build_free_group_join(channel, demo_user_id)
+            samples.append((f"Free group details · {channel.get('name', 'Group')}", join_text, join_markup))
+
+        first_paid = next((ch for ch in channels if get_ordered_plan_items(ch)), None)
+        if first_paid:
+            plan_key, plan_price = get_ordered_plan_items(first_paid)[0]
+            user_carts[demo_user_id] = [{
+                "channel_id": first_paid["channel_id"],
+                "name": first_paid["name"],
+                "t": plan_key,
+                "price": int(plan_price),
+            }]
+            cart_text, cart_markup = build_cart_summary(demo_user_id)
+            samples.append(("Cart and checkout", cart_text, cart_markup))
+    finally:
+        user_carts.pop(demo_user_id, None)
+    return samples
+
+
+def _send_message_test_demo(chat_id, message_id=None):
     target_id = _get_message_test_target_user_id()
     if not target_id:
-        send_admin_reply("❌ Set a testing user before starting a test session.")
+        send_admin_reply("❌ Set a tester who has started the bot before sending a demo.")
         _show_message_test_menu(chat_id, message_id)
         return
-    try:
-        settings_col.update_one(
-            {"_id": _MESSAGE_TEST_SETTING_ID},
-            {"$set": {
-                "enabled": bool(active),
-                "updated_by": current_admin_id(),
-                "updated_at": datetime.now(),
-            }},
-            upsert=True,
-        )
-    except Exception as e:
-        print(f"[message-test] could not update test session: {e}", flush=True)
-        send_admin_reply("❌ Couldn't update the message-testing session.")
-        return
-    _set_message_test_active(active)
-    if active:
+    bot.send_message(chat_id, "📨 Sending a one-time demo run to the configured tester.", vanish_delay=None)
+
+    def run_demo():
         try:
+            samples = _build_message_test_demo_samples(target_id)
             bot.send_message(
                 target_id,
-                "▶️ The admin started a message-testing session. Future bot messages sent to private users will be copied here. "
-                "Reply to a copied message with feedback to send it to the admin.",
-                vanish_delay=None,
+                f"🧪 <b>Bot demo run</b>\n\n{len(samples)} sample screens built from the current bot configuration. "
+                "Reply to any message with feedback. Demo action buttons are disabled.",
+                parse_mode="HTML", vanish_delay=None,
             )
+            for index, (label, text, markup) in enumerate(samples, start=1):
+                safe_markup = _demo_safe_markup(markup)
+                demo_text = f"<i>DEMO {index} · {escape(label)}</i>\n\n{text or ''}"
+                send_rich_menu(target_id, demo_text, reply_markup=safe_markup, delay=None)
+                time.sleep(1.05)
+            bot.send_message(target_id, "✅ Demo run complete. Reply to any demo screen with your feedback.", vanish_delay=None)
+            bot.send_message(chat_id, f"✅ Demo run sent to tester ({len(samples)} sample screens).", vanish_delay=None)
         except Exception as e:
-            print(f"[message-test] could not notify tester user={target_id}: {e}", flush=True)
-            settings_col.update_one({"_id": _MESSAGE_TEST_SETTING_ID}, {"$set": {"enabled": False}})
-            _set_message_test_active(False)
-            send_admin_reply("❌ I couldn't reach the tester. Ask them to open the bot and press Start again.")
-    else:
-        try:
-            bot.send_message(target_id, "⏹ The message-testing session has ended. No more copies will be sent.", vanish_delay=None)
-        except Exception as e:
-            print(f"[message-test] could not notify tester user={target_id}: {e}", flush=True)
-    _show_message_test_menu(chat_id, message_id)
+            print(f"[message-test] demo run failed for tester {target_id}: {e}", flush=True)
+            try:
+                bot.send_message(chat_id, f"❌ Demo run failed. {escape(str(e)[:500])}", parse_mode="HTML", vanish_delay=None)
+            except Exception:
+                pass
+
+    Thread(target=run_demo, daemon=True).start()
+
+
+@bot.callback_query_handler(func=lambda call: call.data == "message_test_demo_noop")
+def cb_message_test_demo_noop(call):
+    bot.answer_callback_query(call.id, "Demo preview only. This button is disabled.")
 
 
 @bot.message_handler(
@@ -5906,10 +5905,8 @@ def admin_menu_action(call):
         _show_message_test_menu(chat_id, call.message.message_id)
     elif action == 'admin_mtest_set':
         _prompt_message_test_user(chat_id, call.message.message_id)
-    elif action == 'admin_mtest_start':
-        _set_message_test_session(chat_id, call.message.message_id, True)
-    elif action == 'admin_mtest_stop':
-        _set_message_test_session(chat_id, call.message.message_id, False)
+    elif action == 'admin_mtest_demo':
+        _send_message_test_demo(chat_id, call.message.message_id)
     elif action == 'admin_mtest_disable':
         _disable_message_test_user(chat_id, call.message.message_id)
     elif action == 'admin_home':
