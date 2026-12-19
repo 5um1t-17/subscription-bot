@@ -5992,7 +5992,7 @@ def cb_trial_add(call):
         send_admin_reply("❌ Channel not found.")
         return
     msg = send_prompt(ADMIN_ID,
-        f"Enter the free-trial duration for *{escape_markdown(ch_data['name'])}* as `Days:Hours:Mins`.\n\n"
+        f"Enter the free-trial duration for *{escape_markdown(ch_data['name'])}* as `Days:Hours:Mins`, or send `lifetime`.\n\n"
         f"Example: `3:0:0` for 3 days.\n\nSend /cancel to abort.",
         parse_mode="Markdown")
     bot.register_next_step_handler(msg, _trial_add_duration, ch_id)
@@ -6004,15 +6004,11 @@ def _trial_add_duration(message, ch_id):
     try:
         t = parse_duration_only(message.text)
     except Exception:
-        msg = send_prompt(ADMIN_ID, "❌ Invalid duration. Use `Days:Hours:Mins`, e.g. `3:0:0`. Send /cancel to abort.", parse_mode="Markdown")
-        bot.register_next_step_handler(msg, _trial_add_duration, ch_id)
-        return
-    if t == "lifetime":
-        msg = send_prompt(ADMIN_ID, "❌ Free trials must have a finite duration. Use `Days:Hours:Mins`, e.g. `3:0:0`.", parse_mode="Markdown")
+        msg = send_prompt(ADMIN_ID, "❌ Invalid duration. Use `Days:Hours:Mins` or `lifetime`, e.g. `3:0:0`. Send /cancel to abort.", parse_mode="Markdown")
         bot.register_next_step_handler(msg, _trial_add_duration, ch_id)
         return
     msg = send_prompt(ADMIN_ID, "Now send the display *name* for this free trial, e.g. `Free 3 Days`.", parse_mode="Markdown")
-    bot.register_next_step_handler(msg, _trial_add_name, ch_id, int(t))
+    bot.register_next_step_handler(msg, _trial_add_name, ch_id, "lifetime" if t == "lifetime" else int(t))
 
 def _trial_add_name(message, ch_id, duration_minutes):
     if message.text and message.text.strip().lower() in ('/cancel', 'cancel', '/stop', 'stop'):
@@ -6076,7 +6072,7 @@ def cb_trial_edit_duration(call):
         send_admin_reply("❌ Free trial not found.")
         return
     msg = send_prompt(ADMIN_ID,
-        f"Send the new duration as `Days:Hours:Mins` (currently {format_label(trial.get('duration_minutes'))}).\n\n"
+        f"Send the new duration as `Days:Hours:Mins` or `lifetime` (currently {format_label(trial.get('duration_minutes'))}).\n\n"
         f"Example: `3:0:0` for 3 days.",
         parse_mode="Markdown")
     bot.register_next_step_handler(msg, _trial_save_duration, trial_id)
@@ -6085,14 +6081,11 @@ def _trial_save_duration(message, trial_id):
     try:
         t = parse_duration_only(message.text)
     except Exception:
-        send_admin_reply("❌ Invalid duration. Use `Days:Hours:Mins`, e.g. `3:0:0`.")
-        return
-    if t == "lifetime":
-        send_admin_reply("❌ Free trials must have a finite duration.")
+        send_admin_reply("❌ Invalid duration. Use `Days:Hours:Mins` or `lifetime`, e.g. `3:0:0`.")
         return
     free_trials_col.update_one({"trial_id": trial_id},
-                               {"$set": {"duration_minutes": int(t), "updated_at": datetime.now()}})
-    send_admin_reply(f"✅ Trial duration updated to {format_label(int(t))}.")
+                               {"$set": {"duration_minutes": "lifetime" if t == "lifetime" else int(t), "updated_at": datetime.now()}})
+    send_admin_reply(f"✅ Trial duration updated to {format_label(t)}.")
 
 @bot.callback_query_handler(func=lambda call: call.data.startswith('trialon_'))
 def cb_trial_enable(call):
@@ -6154,7 +6147,7 @@ def cb_trial_delete(call):
     edit_menu(call.message.chat.id, call.message.message_id,
               f"⚠️ Delete free trial *{escape_markdown(trial.get('name') or 'Unnamed')}*?\n\n"
               f"Existing claims will be kept permanently (one-trial-ever rule). Active trial "
-              f"subscribers keep access until their trial naturally expires.",
+              f"subscribers keep the access period they were granted.",
               reply_markup=markup, parse_mode="Markdown")
 
 @bot.callback_query_handler(func=lambda call: call.data.startswith('trialdelconf_'))
@@ -6190,12 +6183,13 @@ def _active_paid_sub_for(user_id, ch_id):
     return None
 
 def _create_trial_invite(ch_id, expiry_ts):
-    """Create a SINGLE-USE invite link (member_limit=1) that expires at the trial
-    end. Retries on Telegram 429 rate limits. Returns the link or None if it kept
-    failing — never a permanent/public channel link."""
+    """Create a single-use invite, optionally expiring at the trial end."""
+    invite_options = {"member_limit": 1}
+    if expiry_ts is not None:
+        invite_options["expire_date"] = expiry_ts
     for attempt in range(3):
         try:
-            return bot.create_chat_invite_link(ch_id, member_limit=1, expire_date=expiry_ts)
+            return bot.create_chat_invite_link(ch_id, **invite_options)
         except telebot.apihelper.ApiTelegramException as e:
             if e.error_code == 429:
                 _sleep_retry_after(e)
@@ -6230,13 +6224,20 @@ def _grant_trial_subscription(user_id, trial, claim, ch_id):
 
     stored_link = claim.get('invite_link')
     stored_exp = claim.get('invite_expires_at')
-    if stored_link and stored_exp and _ts_of(stored_exp) > now_ts:
+    is_lifetime = str(trial.get('duration_minutes', '')).lower() == 'lifetime'
+    invite_is_reusable = (
+        stored_link and (
+            (is_lifetime and stored_exp is None)
+            or (stored_exp is not None and _ts_of(stored_exp) > now_ts)
+        )
+    )
+    if invite_is_reusable:
         # Reuse the invite already persisted for this claim.
         link_str = stored_link
-        expiry_dt = _dt_of(stored_exp)
+        expiry_dt = _dt_of(stored_exp) if stored_exp is not None else None
     else:
-        expiry_dt = now + timedelta(minutes=int(trial['duration_minutes']))
-        expiry_ts = int(expiry_dt.timestamp())
+        expiry_dt = None if is_lifetime else now + timedelta(minutes=int(trial['duration_minutes']))
+        expiry_ts = int(expiry_dt.timestamp()) if expiry_dt is not None else None
 
         # Safety net: make sure a previously kicked user is not banned from joining.
         try:
@@ -6264,8 +6265,8 @@ def _grant_trial_subscription(user_id, trial, claim, ch_id):
     users_col.update_one(
         {"user_id": int(user_id), "channel_id": int(ch_id)},
         {"$set": {
-            "expiry": expiry_dt.timestamp(),
-            "lifetime": False,
+            "expiry": expiry_dt.timestamp() if expiry_dt is not None else None,
+            "lifetime": expiry_dt is None,
             "reminded_24h": False,
             "reminded_1h": False,
             "reminded_7d": False,
@@ -6539,12 +6540,18 @@ def _process_trial_claim(call, raw_trial_id):
         pass
 
     ch_name = channel.get('name') or f"Channel {ch_id}"
+    expiry_text = expiry_dt.strftime('%Y-%m-%d %H:%M') if expiry_dt else "No expiry"
+    invite_note = (
+        "Your invite is single-use and access will remain active permanently."
+        if expiry_dt is None else
+        "Your invite is single-use and expires with the trial."
+    )
     text = (
         f"🎁 <b>Free trial activated!</b>\n\n"
         f"😍 Channel: {escape_markdown(ch_name)}\n"
         f"⏱ Duration: {format_label(trial['duration_minutes'])}\n"
-        f"⌛ Expires: {expiry_dt.strftime('%Y-%m-%d %H:%M')}\n\n"
-        f"Tap below to join. Your invite is single-use and expires with the trial."
+        f"⌛ Expires: {expiry_text}\n\n"
+        f"Tap below to join. {invite_note}"
     )
     join_markup = InlineKeyboardMarkup().add(
         InlineKeyboardButton("🔗 Join Now", url=link_str)
@@ -7131,15 +7138,22 @@ def finalize_channel(message, ch_id, ch_name):
         existing_max = list(existing_max)
         next_order = (existing_max[0].get('order', 0) + 1) if existing_max else 1
         existing_channel = channels_col.find_one({"channel_id": ch_id}, {"_id": 1})
+        is_new_channel = existing_channel is None
         if not existing_channel:
             channels_col.update_many(
                 {"admin_id": ADMIN_ID, "manual_new": True},
                 {"$unset": {"manual_new": ""}},
             )
+        channel_fields = {"name": ch_name, "plans": plans_dict, "admin_id": ADMIN_ID, "order": next_order}
+        if is_new_channel:
+            channel_fields.update({
+                "new_channel_announcement_status": "pending",
+                "new_channel_trial_setup_done": False,
+            })
         channels_col.update_one(
             {"channel_id": ch_id},
             {
-                "$set": {"name": ch_name, "plans": plans_dict, "admin_id": ADMIN_ID, "order": next_order},
+                "$set": channel_fields,
                 "$setOnInsert": {"created_at": datetime.now()},
             },
             upsert=True,
@@ -7469,7 +7483,7 @@ def preview_editor_action(call):
 def save_channel_description(message, ch_id):
     if message.text and message.text.strip().lower() in ('/skip', 'skip'):
         channels_col.update_one({"channel_id": ch_id}, {"$unset": {"description": ""}})
-        send_admin_reply("✅ Channel saved! No description set.")
+        _continue_channel_add_setup(ch_id)
         return
 
     if not message.text:
@@ -7479,7 +7493,276 @@ def save_channel_description(message, ch_id):
 
     description = message.text.strip()
     channels_col.update_one({"channel_id": ch_id}, {"$set": {"description": description}})
-    send_admin_reply(f"✅ Channel saved with description!\n\n_{description}_", parse_mode="Markdown")
+    _continue_channel_add_setup(ch_id)
+
+
+def _continue_channel_add_setup(ch_id):
+    channel = channels_col.find_one({"channel_id": int(ch_id)})
+    if not channel:
+        send_admin_reply("❌ Channel could not be found after saving.")
+        return
+    if channel.get("new_channel_announcement_status") == "pending":
+        if channel.get("new_channel_trial_setup_done"):
+            _announce_new_channel_to_users(ch_id)
+        else:
+            prompt = send_prompt(
+                ADMIN_ID,
+                "🎁 Optional free trial for this new channel. Send `lifetime` or a duration as `Days:Hours:Mins` (for example `3:0:0`). Type /skip for no trial.",
+                parse_mode="Markdown",
+            )
+            bot.register_next_step_handler(prompt, _save_initial_channel_trial, int(ch_id))
+        return
+    send_admin_reply("✅ Channel saved.")
+
+
+def _save_initial_channel_trial(message, ch_id):
+    raw = (getattr(message, "text", None) or "").strip()
+    if raw.lower() in ("/skip", "skip", "/cancel", "cancel"):
+        channels_col.update_one(
+            {"channel_id": int(ch_id), "new_channel_announcement_status": "pending"},
+            {"$set": {"new_channel_trial_setup_done": True}},
+        )
+        _announce_new_channel_to_users(ch_id)
+        return
+    try:
+        duration = parse_duration_only(raw)
+    except Exception:
+        prompt = send_prompt(
+            ADMIN_ID,
+            "❌ Invalid trial duration. Send `lifetime` or `Days:Hours:Mins` such as `3:0:0`, or type /skip for no trial.",
+            parse_mode="Markdown",
+        )
+        bot.register_next_step_handler(prompt, _save_initial_channel_trial, int(ch_id))
+        return
+
+    channel = channels_col.find_one({"channel_id": int(ch_id), "new_channel_announcement_status": "pending"})
+    if not channel:
+        send_admin_reply("❌ This channel setup is no longer pending.")
+        return
+    trial_id = channel.get("new_channel_trial_id") or secrets.token_hex(4)
+    now = datetime.now()
+    try:
+        channels_col.update_one(
+            {"_id": channel["_id"], "new_channel_announcement_status": "pending"},
+            {"$set": {"new_channel_trial_id": trial_id}},
+        )
+        free_trials_col.update_one(
+            {"trial_id": trial_id},
+            {
+                "$set": {
+                    "channel_id": int(ch_id), "name": "Free Trial",
+                    "duration_minutes": "lifetime" if duration == "lifetime" else int(duration),
+                    "enabled": True, "updated_at": now,
+                },
+                "$setOnInsert": {"trial_id": trial_id, "created_at": now},
+            },
+            upsert=True,
+        )
+        channels_col.update_one(
+            {"_id": channel["_id"], "new_channel_announcement_status": "pending"},
+            {"$set": {"new_channel_trial_setup_done": True}},
+        )
+    except Exception as e:
+        print(f"[new_channel] could not save free trial for {ch_id}: {e}", flush=True)
+        prompt = send_prompt(
+            ADMIN_ID,
+            "❌ I couldn't save that free trial. Send the duration again, or type /skip to finish without a trial.",
+        )
+        bot.register_next_step_handler(prompt, _save_initial_channel_trial, int(ch_id))
+        return
+    _announce_new_channel_to_users(ch_id)
+
+
+def _build_new_channel_announcement(channel, trials):
+    name = _minimal_message_text(channel.get("name") or "New group/channel")
+    plans = get_ordered_plan_items(channel)
+    lines = [f"🆕 New group added to the bot", "", name]
+    if plans:
+        lines.extend(["", "Plans"])
+        lines.extend(f"• {format_label(duration)} — ₹{price}" for duration, price in plans)
+    if trials:
+        lines.extend(["", "🎁 Explore the free trial"])
+        lines.extend(
+            f"• {_minimal_message_text(trial.get('name') or 'Free Trial')} — {format_label(trial.get('duration_minutes'))}"
+            for trial in trials
+        )
+    lines.extend(["", "Tap below to view the plans and join."])
+    return "\n".join(lines)
+
+
+def _send_new_channel_announcement(chat_id, channel, text, markup, media=None):
+    if media and len(text) <= 900:
+        media_id = media.get("file_id")
+        try:
+            if media.get("type") == "video":
+                bot.send_video(chat_id, media_id, caption=text, reply_markup=markup, vanish_delay=None)
+            else:
+                bot.send_photo(chat_id, media_id, caption=text, reply_markup=markup, vanish_delay=None)
+            return True
+        except Exception as e:
+            print(f"[new_channel] preview send failed for user {chat_id}, retrying text-only: {e}", flush=True)
+    elif media:
+        # Telegram media captions are limited to 1024 characters. Keep the
+        # preview and its Join button together, then send the full plan list as
+        # a permanent follow-up so no prices disappear from long announcements.
+        media_id = media.get("file_id")
+        media_sent = False
+        short_text = (
+            "🆕 New group added to the bot\n\n"
+            f"{_minimal_message_text(channel.get('name') or 'New group/channel')}\n\n"
+            "Tap below to view plans and join."
+        )
+        try:
+            if media.get("type") == "video":
+                bot.send_video(chat_id, media_id, caption=short_text, reply_markup=markup, vanish_delay=None)
+            else:
+                bot.send_photo(chat_id, media_id, caption=short_text, reply_markup=markup, vanish_delay=None)
+            media_sent = True
+        except Exception as e:
+            print(f"[new_channel] preview send failed for user {chat_id}, retrying text-only: {e}", flush=True)
+        if media_sent:
+            for attempt in range(3):
+                try:
+                    bot.send_message(chat_id, text, vanish_delay=None)
+                    return True
+                except telebot.apihelper.ApiTelegramException as e:
+                    if e.error_code == 429 and attempt < 2:
+                        _sleep_retry_after(e)
+                        continue
+                    # The preview already reached this user with a working
+                    # Join button, so do not resend it and create duplicates.
+                    print(f"[new_channel] plan details failed for user {chat_id}: {e}", flush=True)
+                    return True
+                except Exception as e:
+                    print(f"[new_channel] plan details failed for user {chat_id}: {e}", flush=True)
+                    return True
+    bot.send_message(chat_id, text, reply_markup=markup, vanish_delay=None)
+    return True
+
+
+def _announce_new_channel_to_users(ch_id):
+    """Queue a potentially large announcement so bot updates stay responsive."""
+    Thread(
+        target=_announce_new_channel_to_users_worker,
+        args=(int(ch_id),),
+        daemon=True,
+    ).start()
+    send_admin_reply("📣 New-channel announcement queued. I’ll send a delivery summary when it finishes.")
+
+
+def _announce_new_channel_to_users_worker(ch_id):
+    try:
+        _announce_new_channel_to_users_worker_inner(ch_id)
+    except Exception as e:
+        print(f"[new_channel] announcement worker failed for {ch_id}: {e}", flush=True)
+        channels_col.update_one(
+            {"channel_id": int(ch_id), "new_channel_announcement_status": "sending"},
+            {"$set": {"new_channel_announcement_status": "pending"},
+             "$unset": {"new_channel_announcement_claim": ""}},
+        )
+        send_admin_reply(f"❌ The new-channel announcement stopped unexpectedly: {e}")
+
+
+def _announce_new_channel_to_users_worker_inner(ch_id):
+    channel = channels_col.find_one({"channel_id": int(ch_id), "new_channel_announcement_status": "pending"})
+    if not channel:
+        return
+    claim_token = secrets.token_hex(8)
+    claim = channels_col.update_one(
+        {"_id": channel["_id"], "new_channel_announcement_status": "pending"},
+        {"$set": {
+            "new_channel_announcement_status": "sending",
+            "new_channel_announcement_claim": claim_token,
+            "new_channel_announcement_started_at": datetime.now(),
+        }},
+    )
+    if not claim.modified_count:
+        return
+
+    trials = list(free_trials_col.find({"channel_id": int(ch_id), "enabled": True}).sort("created_at", 1))
+    text = _build_new_channel_announcement(channel, trials)
+    if len(text) > 4096:
+        # Keep the announcement within Telegram's text-message limit while
+        # retaining as many complete plan entries as fit.
+        header = ["🆕 New group added to the bot", "", _minimal_message_text(channel.get("name") or "New group/channel")]
+        if trials:
+            header.extend(["", "🎁 Explore the free trial"])
+            header.extend(
+                f"• {_minimal_message_text(trial.get('name') or 'Free Trial')} — {format_label(trial.get('duration_minutes'))}"
+                for trial in trials
+            )
+        header.extend(["", "Plans"])
+        base = "\n".join(header)
+        for duration, price in get_ordered_plan_items(channel):
+            entry = f"\n• {format_label(duration)} — ₹{price}"
+            if len(base) + len(entry) > 3900:
+                break
+            base += entry
+        text = base + "\n\nTap below to view all plans and join."
+    markup = InlineKeyboardMarkup().add(
+        InlineKeyboardButton("🔗 Join & View Plans", callback_data=f"browse_{int(ch_id)}", style="success")
+    )
+    previews = _channel_preview_media(channel)
+    preview = previews[0] if previews else None
+
+    try:
+        raw_user_ids = seen_users_col.distinct("user_id")
+    except Exception as e:
+        channels_col.update_one(
+            {"_id": channel["_id"], "new_channel_announcement_claim": claim_token},
+            {"$set": {"new_channel_announcement_status": "pending"},
+             "$unset": {"new_channel_announcement_claim": ""}},
+        )
+        send_admin_reply(f"❌ Couldn't load users for the new-channel announcement: {e}")
+        return
+
+    user_ids = set()
+    for raw_user_id in raw_user_ids:
+        try:
+            user_id = int(raw_user_id)
+            if user_id > 0:
+                user_ids.add(user_id)
+        except (TypeError, ValueError):
+            continue
+
+    sent = failed = 0
+    failures = []
+    for user_id in sorted(user_ids):
+        attempts = 0
+        while attempts < 3:
+            attempts += 1
+            try:
+                _send_new_channel_announcement(user_id, channel, text, markup, preview)
+                sent += 1
+                break
+            except telebot.apihelper.ApiTelegramException as e:
+                if e.error_code == 429 and attempts < 3:
+                    _sleep_retry_after(e)
+                    continue
+                failed += 1
+                if len(failures) < 5:
+                    failures.append(f"{user_id}: {e}")
+                break
+            except Exception as e:
+                failed += 1
+                if len(failures) < 5:
+                    failures.append(f"{user_id}: {e}")
+                break
+
+    final_status = "sent" if not failed else "sent_with_failures"
+    channels_col.update_one(
+        {"_id": channel["_id"], "new_channel_announcement_claim": claim_token},
+        {"$set": {
+            "new_channel_announcement_status": final_status,
+            "new_channel_announcement_sent_at": datetime.now(),
+            "new_channel_announcement_sent_count": sent,
+            "new_channel_announcement_failed_count": failed,
+        }, "$unset": {"new_channel_announcement_claim": ""}},
+    )
+    report = f"✅ New-channel announcement sent to {sent} user(s). Failed: {failed}."
+    if failures:
+        report += "\n\nFirst failures:\n" + "\n".join(failures)
+    send_admin_reply(report)
 
 # --- ADMIN: MANAGE A SPECIFIC CHANNEL ---
 
@@ -11436,7 +11719,7 @@ def kick_expired_users():
     # holds even after the trial ends, the user leaves, or the bot restarts.
     try:
         free_trial_claims_col.update_many(
-            {"status": "active", "trial_expiry": {"$lte": datetime.now()}},
+            {"status": "active", "trial_expiry": {"$type": "date", "$lte": datetime.now()}},
             {"$set": {"status": "expired", "expired_at": datetime.now()}}
         )
     except Exception:
