@@ -7119,36 +7119,59 @@ def get_plans(message):
     msg = send_prompt(ADMIN_ID,
         f"Chat detected: *{escape_markdown(ch_name)}*\n"
         f"Chat ID: `{ch_id}`\n\n"
-        "Enter plans in format (Days:Hours:Mins:Price):\n`D:H:M:Price, D:H:M:Price` \n\n"
-        "Example:\n`1:0:0:99, 0:2:30:49`\n(1 Day for ₹99, and 2 hours 30 mins for ₹49)\n\n"
-        "For a permanent plan, use `lifetime:Price` instead, e.g. `lifetime:999`", parse_mode="Markdown")
-    bot.register_next_step_handler(msg, finalize_channel, ch_id, ch_name)
+        "Is this a free group? Reply `yes` or `no`.\n"
+        "Send /cancel to stop.", parse_mode="Markdown")
+    bot.register_next_step_handler(msg, _save_channel_free_choice, ch_id, ch_name)
 
-def finalize_channel(message, ch_id, ch_name):
+
+def _save_channel_free_choice(message, ch_id, ch_name):
+    choice = (getattr(message, "text", None) or "").strip().lower()
+    if choice in ("/cancel", "cancel"):
+        send_admin_reply("✅ Adding the group/channel was cancelled.")
+        return
+    if choice in ("yes", "y", "free"):
+        _save_channel_definition(ch_id, ch_name, {}, is_free=True)
+        return
+    if choice not in ("no", "n", "paid", "premium"):
+        prompt = send_prompt(ADMIN_ID, "Reply `yes` for a free group or `no` for a premium group. Send /cancel to stop.", parse_mode="Markdown")
+        bot.register_next_step_handler(prompt, _save_channel_free_choice, ch_id, ch_name)
+        return
+
+    prompt = send_prompt(ADMIN_ID,
+        "Enter plans in format (Days:Hours:Mins:Price):\n`D:H:M:Price, D:H:M:Price`\n\n"
+        "Example: `1:0:0:99, 0:2:30:49`\n"
+        "For a permanent plan, use `lifetime:Price`, for example `lifetime:999`.\n\n"
+        "Send /cancel to stop.", parse_mode="Markdown")
+    bot.register_next_step_handler(prompt, finalize_channel, ch_id, ch_name)
+
+
+def _save_channel_definition(ch_id, ch_name, plans_dict, is_free):
     try:
-        raw_plans = message.text.split(',')
-        plans_dict = {}
-        for p in raw_plans:
-            total_minutes, price = parse_duration_and_price(p)
-            plans_dict[total_minutes] = price
-        if not plans_dict:
-            raise ValueError
-
-        existing_max = channels_col.find({"admin_id": ADMIN_ID}).sort("order", -1).limit(1)
-        existing_max = list(existing_max)
+        existing_max = list(channels_col.find({"admin_id": ADMIN_ID}).sort("order", -1).limit(1))
         next_order = (existing_max[0].get('order', 0) + 1) if existing_max else 1
-        existing_channel = channels_col.find_one({"channel_id": ch_id}, {"_id": 1})
+        existing_channel = channels_col.find_one({"channel_id": ch_id}, {"_id": 1, "plans": 1})
         is_new_channel = existing_channel is None
         if not existing_channel:
             channels_col.update_many(
                 {"admin_id": ADMIN_ID, "manual_new": True},
                 {"$unset": {"manual_new": ""}},
             )
-        channel_fields = {"name": ch_name, "plans": plans_dict, "admin_id": ADMIN_ID, "order": next_order}
+        channel_fields = {
+            "name": ch_name,
+            "is_free": bool(is_free),
+            "admin_id": ADMIN_ID,
+            "order": next_order,
+        }
+        if is_free:
+            # Retain any previously configured paid plans if an existing channel
+            # is being reclassified as free. New free groups have no paid plans.
+            channel_fields["plans"] = (existing_channel or {}).get("plans", {})
+        else:
+            channel_fields["plans"] = plans_dict
         if is_new_channel:
             channel_fields.update({
                 "new_channel_announcement_status": "pending",
-                "new_channel_trial_setup_done": False,
+                "new_channel_trial_setup_done": bool(is_free),
             })
         channels_col.update_one(
             {"channel_id": ch_id},
@@ -7159,19 +7182,37 @@ def finalize_channel(message, ch_id, ch_name):
             upsert=True,
         )
         bot_username = bot.get_me().username
+        saved_label = "Free group" if is_free else "Plans"
         send_admin_reply(
-            f"✅ Plans saved for *{escape_markdown(ch_name)}*!\n"
+            f"✅ {saved_label} saved for *{escape_markdown(ch_name)}*!\n"
             f"Chat ID: `{ch_id}`\n\n"
             f"Invite Link:\n`https://t.me/{bot_username}?start={ch_id}`",
             parse_mode="Markdown",
         )
 
-        # Now ask for an optional photo/video preview
-        msg = send_prompt(ADMIN_ID,
+        preview_prompt = send_prompt(ADMIN_ID,
             "🖼 *Optional preview:* Send photos/videos together as an album or one at a time. "
             "When finished, send *Done* (or /done).\n\n"
             "All sent media will be combined into one preview. Send /skip to continue without a preview.", parse_mode="Markdown")
-        _begin_channel_preview_upload(msg, ch_id, True)
+        _begin_channel_preview_upload(preview_prompt, ch_id, True)
+    except Exception as e:
+        print(f"[add_channel] could not save {ch_id}: {e}", flush=True)
+        send_admin_reply("❌ Couldn't save this group/channel. Check its details and try /add again.")
+
+
+def finalize_channel(message, ch_id, ch_name):
+    if message.text and message.text.strip().lower() in ('/cancel', 'cancel'):
+        send_admin_reply("✅ Adding the group/channel was cancelled.")
+        return
+    try:
+        raw_plans = message.text.split(',')
+        plans_dict = {}
+        for p in raw_plans:
+            total_minutes, price = parse_duration_and_price(p)
+            plans_dict[total_minutes] = price
+        if not plans_dict:
+            raise ValueError
+        _save_channel_definition(ch_id, ch_name, plans_dict, is_free=False)
     except Exception:
         send_admin_reply("❌ Invalid format. Please use `Days:Hours:Mins:Price` or `lifetime:Price`, comma-separated. Use /add to retry.")
 
@@ -7575,23 +7616,17 @@ def _save_initial_channel_trial(message, ch_id):
 
 def _build_new_channel_announcement(channel, trials):
     name = _minimal_message_text(channel.get("name") or "New group/channel")
-    plans = get_ordered_plan_items(channel)
-    lines = [f"🆕 New group added to the bot", "", name]
-    if plans:
-        lines.extend(["", "Plans"])
-        lines.extend(f"• {format_label(duration)} — ₹{price}" for duration, price in plans)
+    is_free = bool(channel.get("is_free"))
+    title = "🆓 Free group added" if is_free else "🆕 New group added to the bot"
+    lines = [title, "", name]
     if trials:
-        lines.extend(["", "🎁 Explore the free trial"])
-        lines.extend(
-            f"• {_minimal_message_text(trial.get('name') or 'Free Trial')} — {format_label(trial.get('duration_minutes'))}"
-            for trial in trials
-        )
-    lines.extend(["", "Tap below to view the plans and join."])
+        lines.append("")
+        lines.extend(f"🎁 Explore free trial: {format_label(trial.get('duration_minutes'))}" for trial in trials)
     return "\n".join(lines)
 
 
 def _send_new_channel_announcement(chat_id, channel, text, markup, media=None):
-    if media and len(text) <= 900:
+    if media:
         media_id = media.get("file_id")
         try:
             if media.get("type") == "video":
@@ -7601,41 +7636,6 @@ def _send_new_channel_announcement(chat_id, channel, text, markup, media=None):
             return True
         except Exception as e:
             print(f"[new_channel] preview send failed for user {chat_id}, retrying text-only: {e}", flush=True)
-    elif media:
-        # Telegram media captions are limited to 1024 characters. Keep the
-        # preview and its Join button together, then send the full plan list as
-        # a permanent follow-up so no prices disappear from long announcements.
-        media_id = media.get("file_id")
-        media_sent = False
-        short_text = (
-            "🆕 New group added to the bot\n\n"
-            f"{_minimal_message_text(channel.get('name') or 'New group/channel')}\n\n"
-            "Tap below to view plans and join."
-        )
-        try:
-            if media.get("type") == "video":
-                bot.send_video(chat_id, media_id, caption=short_text, reply_markup=markup, vanish_delay=None)
-            else:
-                bot.send_photo(chat_id, media_id, caption=short_text, reply_markup=markup, vanish_delay=None)
-            media_sent = True
-        except Exception as e:
-            print(f"[new_channel] preview send failed for user {chat_id}, retrying text-only: {e}", flush=True)
-        if media_sent:
-            for attempt in range(3):
-                try:
-                    bot.send_message(chat_id, text, vanish_delay=None)
-                    return True
-                except telebot.apihelper.ApiTelegramException as e:
-                    if e.error_code == 429 and attempt < 2:
-                        _sleep_retry_after(e)
-                        continue
-                    # The preview already reached this user with a working
-                    # Join button, so do not resend it and create duplicates.
-                    print(f"[new_channel] plan details failed for user {chat_id}: {e}", flush=True)
-                    return True
-                except Exception as e:
-                    print(f"[new_channel] plan details failed for user {chat_id}: {e}", flush=True)
-                    return True
     bot.send_message(chat_id, text, reply_markup=markup, vanish_delay=None)
     return True
 
@@ -7681,26 +7681,18 @@ def _announce_new_channel_to_users_worker_inner(ch_id):
 
     trials = list(free_trials_col.find({"channel_id": int(ch_id), "enabled": True}).sort("created_at", 1))
     text = _build_new_channel_announcement(channel, trials)
-    if len(text) > 4096:
-        # Keep the announcement within Telegram's text-message limit while
-        # retaining as many complete plan entries as fit.
-        header = ["🆕 New group added to the bot", "", _minimal_message_text(channel.get("name") or "New group/channel")]
-        if trials:
-            header.extend(["", "🎁 Explore the free trial"])
-            header.extend(
-                f"• {_minimal_message_text(trial.get('name') or 'Free Trial')} — {format_label(trial.get('duration_minutes'))}"
-                for trial in trials
-            )
-        header.extend(["", "Plans"])
-        base = "\n".join(header)
-        for duration, price in get_ordered_plan_items(channel):
-            entry = f"\n• {format_label(duration)} — ₹{price}"
-            if len(base) + len(entry) > 3900:
-                break
-            base += entry
-        text = base + "\n\nTap below to view all plans and join."
+    if len(text) > 900:
+        title = "🆓 Free group added" if channel.get("is_free") else "🆕 New group added to the bot"
+        name = _minimal_message_text(channel.get("name") or "New group/channel")
+        trial = trials[0] if trials else None
+        trial_text = f"\n\n🎁 Explore free trial: {format_label(trial.get('duration_minutes'))}" if trial else ""
+        text = f"{title}\n\n{name}{trial_text}"
     markup = InlineKeyboardMarkup().add(
-        InlineKeyboardButton("🔗 Join & View Plans", callback_data=f"browse_{int(ch_id)}", style="success")
+        InlineKeyboardButton(
+            "Join Now" if channel.get("is_free") else "Join",
+            callback_data=f"browse_{int(ch_id)}",
+            style="success",
+        )
     )
     previews = _channel_preview_media(channel)
     preview = previews[0] if previews else None
