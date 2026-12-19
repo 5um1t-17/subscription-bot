@@ -2103,6 +2103,9 @@ def _build_rich_input(text, markup, parse_mode="HTML", media=None, media_kind=No
     buttons_html = _rich_buttons_html(markup)
     if buttons_html is None:
         return None
+    # Only this function may add tg-button markup to a Rich Message. Strip any
+    # such tags already present in message copy before appending trusted buttons.
+    text = _strip_rich_button_tags_from_plain_text(text)
     content_type, body = _rich_body(text, parse_mode)
     if content_type is None:
         return None
@@ -4750,6 +4753,21 @@ def _strip_rich_button_tags_from_plain_text(text):
     return _RICH_BUTTON_TAG_RE.sub("", text)
 
 
+def _sanitize_plain_telegram_payload(value, field_name=None):
+    """Remove rich-button tags recursively from non-Rich-Message API payloads."""
+    if field_name in ("rich_message", "richMessage"):
+        return value
+    if isinstance(value, str):
+        return _strip_rich_button_tags_from_plain_text(value)
+    if isinstance(value, dict):
+        return {key: _sanitize_plain_telegram_payload(item, key) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_sanitize_plain_telegram_payload(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_sanitize_plain_telegram_payload(item) for item in value)
+    return value
+
+
 _original_telegram_make_request = telebot.apihelper._make_request
 
 
@@ -4760,21 +4778,8 @@ def _make_request_without_raw_rich_button_tags(token, method_name, method='get',
     rich_message payload. Plain message/caption API calls must never expose the
     markup as literal text to a user.
     """
-    if isinstance(params, dict) and "rich_message" not in params and "richMessage" not in params:
-        params = dict(params)
-        for field in ("text", "caption"):
-            if isinstance(params.get(field), str):
-                params[field] = _strip_rich_button_tags_from_plain_text(params[field])
-        media = params.get("media")
-        if isinstance(media, (list, tuple)):
-            cleaned_media = []
-            for item in media:
-                if isinstance(item, dict):
-                    item = dict(item)
-                    if isinstance(item.get("caption"), str):
-                        item["caption"] = _strip_rich_button_tags_from_plain_text(item["caption"])
-                cleaned_media.append(item)
-            params["media"] = cleaned_media
+    if isinstance(params, dict):
+        params = _sanitize_plain_telegram_payload(params)
     return _original_telegram_make_request(token, method_name, method=method, params=params, files=files)
 
 
