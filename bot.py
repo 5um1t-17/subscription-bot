@@ -4735,14 +4735,50 @@ _PLAIN_TEXT_TOKEN_RE = re.compile(
     r"(?<!\w)/[A-Za-z][A-Za-z0-9_]*(?:@[A-Za-z0-9_]+)?|-100\d{8,}|⁽[^⁾]*⁾(?:˖✧)?",
     re.IGNORECASE,
 )
-_RICH_BUTTON_TAG_RE = re.compile(r"</?tg-button(?:-row)?\b[^>]*>", re.IGNORECASE)
+_RICH_BUTTON_TAG_RE = re.compile(
+    r"</?tg-button(?:-row)?\b[^>]*>|"
+    r"&lt;/?tg-button(?:-row)?\b.*?&gt;|"
+    r"&#0*60;/?tg-button(?:-row)?\b.*?&#0*62;",
+    re.IGNORECASE | re.DOTALL,
+)
 
 
 def _strip_rich_button_tags_from_plain_text(text):
     """Keep Rich Message button markup out of ordinary Telegram text payloads."""
-    if not isinstance(text, str) or "<tg-button" not in text.lower():
+    if not isinstance(text, str) or "tg-button" not in text.lower():
         return text
     return _RICH_BUTTON_TAG_RE.sub("", text)
+
+
+_original_telegram_make_request = telebot.apihelper._make_request
+
+
+def _make_request_without_raw_rich_button_tags(token, method_name, method='get', params=None, files=None):
+    """Final guard for ordinary Telegram messages that bypass bot method wrappers.
+
+    Rich Message requests intentionally retain tg-button markup inside their
+    rich_message payload. Plain message/caption API calls must never expose the
+    markup as literal text to a user.
+    """
+    if isinstance(params, dict) and "rich_message" not in params and "richMessage" not in params:
+        params = dict(params)
+        for field in ("text", "caption"):
+            if isinstance(params.get(field), str):
+                params[field] = _strip_rich_button_tags_from_plain_text(params[field])
+        media = params.get("media")
+        if isinstance(media, (list, tuple)):
+            cleaned_media = []
+            for item in media:
+                if isinstance(item, dict):
+                    item = dict(item)
+                    if isinstance(item.get("caption"), str):
+                        item["caption"] = _strip_rich_button_tags_from_plain_text(item["caption"])
+                cleaned_media.append(item)
+            params["media"] = cleaned_media
+    return _original_telegram_make_request(token, method_name, method=method, params=params, files=files)
+
+
+telebot.apihelper._make_request = _make_request_without_raw_rich_button_tags
 
 
 def _style_message_text(text, parse_mode=None, preserve_rich_button_tags=False):
