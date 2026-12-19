@@ -1008,27 +1008,16 @@ def send_force_join_block(chat_id, user_id):
     with _fj_completion_lock:
         _fj_continue_sent_users.discard(user_id)
     settings = get_force_join_settings()
-    channels = settings.get('channels', [])
-    markup = InlineKeyboardMarkup(row_width=1)
-    
-    # Add a join button for each channel
-    for idx, ch in enumerate(channels, 1):
-        url = _fj_channel_url(ch)
-        if url:
-            markup.add(InlineKeyboardButton(f"Join Channel {idx}", url=url))
-        else:
-            markup.add(InlineKeyboardButton(f"Join Channel {idx}", callback_data=FJ_CB_JOIN))
-    
     # Build personalized message with username
     try:
         user_chat = bot.get_chat(user_id)
         username = getattr(user_chat, 'first_name', None) or getattr(user_chat, 'title', None) or str(user_id)
-        text = FJ_MSG_TEXT.format(user_id=user_id, username=escape(username))
     except Exception:
-        text = FJ_MSG_TEXT.format(user_id=user_id, username=str(user_id))
-    
+        username = str(user_id)
+    text, markup = _build_force_join_block(settings, user_id, username)
+
     # For private channels, add instructions about join requests
-    private_channels = [ch for ch in channels if ch.get('is_private')]
+    private_channels = [ch for ch in settings.get('channels', []) if ch.get('is_private')]
     if private_channels:
         text += ""
     
@@ -1057,6 +1046,18 @@ def send_force_join_block(chat_id, user_id):
     except Exception as e:
         print(f"[force-join] could not send block screen to {user_id}: {e}")
         return None
+
+
+def _build_force_join_block(settings, user_id, username):
+    markup = InlineKeyboardMarkup(row_width=1)
+    for idx, channel in enumerate(settings.get('channels', []), 1):
+        url = _fj_channel_url(channel)
+        if url:
+            markup.add(InlineKeyboardButton(f"Join Channel {idx}", url=url))
+        else:
+            markup.add(InlineKeyboardButton(f"Join Channel {idx}", callback_data=FJ_CB_JOIN))
+    text = FJ_MSG_TEXT.format(user_id=user_id, username=escape(str(username)))
+    return text, markup
 
 
 def _fj_clear_block_messages(user_id):
@@ -3513,7 +3514,11 @@ def free_group_join_handler(call):
     markup = InlineKeyboardMarkup().add(InlineKeyboardButton("🔗 Join Group", url=link))
     markup.add(InlineKeyboardButton("⬅️ 𝗕𝗮𝗰𝗸 𝘁𝗼 𝗙𝗿𝗲𝗲 𝗚𝗿𝗼𝘂𝗽𝘀", callback_data="main_free_groups"))
     markup.add(InlineKeyboardButton("𝗛𝗼𝗺𝗲", callback_data="main_menu_back"))
-    edit_menu(call.message.chat.id, call.message.message_id, f"✅ Here's your join link for <b>{escape(ch_data['name'])}</b>!\n\nTap below to join:", reply_markup=markup, parse_mode="HTML", message_obj=call.message)
+    edit_menu(call.message.chat.id, call.message.message_id, _build_free_group_access_message(ch_data['name']), reply_markup=markup, parse_mode="HTML", message_obj=call.message)
+
+
+def _build_free_group_access_message(channel_name):
+    return f"✅ Here's your join link for <b>{escape(channel_name)}</b>!\n\nTap below to join:"
 
 
 # --- ADMIN: SET MAIN MENU IMAGE ---
@@ -5096,8 +5101,7 @@ def _send_channel_unavailable_notices(channel):
             )
             sent_message = bot.send_message(
                 user_id,
-                f"I’m sorry. I can’t currently access {name} on Telegram.\n\n"
-                "Please contact the admin. A backup group/channel will be provided as soon as it is ready.",
+                _build_channel_unavailable_notice(name),
                 reply_markup=markup,
                 vanish_delay=None,
             )
@@ -5211,6 +5215,28 @@ def _is_definitive_chat_access_error(error):
     ))
 
 
+def _build_channel_unavailable_notice(channel_name):
+    """User-facing apology shared by the unavailable and corrected-notice flows."""
+    return (
+        f"I’m sorry. I can’t currently access {channel_name} on Telegram.\n\n"
+        "Please contact the admin. A backup group/channel will be provided as soon as it is ready."
+    )
+
+
+def _build_backup_available_notice(channel_name):
+    return (
+        "Backup is ready\n\n"
+        f"A backup for {channel_name} is now available. Use the button below to join."
+    )
+
+
+def _build_waitlist_available_notice(channel_name):
+    return (
+        f"🔔 Good news! *{channel_name}* is back!\n\n"
+        "Tap below to check out the plans and grab a subscription."
+    )
+
+
 def check_managed_channel_availability():
     """Periodically check managed chats, ignoring transient Bot API failures."""
     try:
@@ -5298,9 +5324,7 @@ def _send_backup_available_notices(channel_id):
             markup.add(InlineKeyboardButton("Join Backup Group", url=invite.invite_link))
             sent_message = bot.send_message(
                 user_id,
-                f"Backup is ready\n\n"
-                f"A backup for {_minimal_message_text(channel.get('name') or 'your group/channel')} is now available. "
-                "Use the button below to join.",
+                _build_backup_available_notice(_minimal_message_text(channel.get('name') or 'your group/channel')),
                 reply_markup=markup,
                 vanish_delay=None,
             )
@@ -5398,8 +5422,7 @@ def _replace_previous_outage_notices(channel, replacement_id=None):
                 markup.add(InlineKeyboardButton("Contact Admin", url=contact_url))
             sent_message = bot.send_message(
                 user_id,
-                f"I’m sorry. I can’t currently access {name} on Telegram.\n\n"
-                "Please contact the admin. A backup group/channel will be provided as soon as it is ready.",
+                _build_channel_unavailable_notice(name),
                 reply_markup=markup,
                 vanish_delay=None,
             )
@@ -5440,16 +5463,20 @@ def _send_revocation_message(user_id):
     try:
         contact_url = contact_admin_url()
         markup = InlineKeyboardMarkup()
-        msg_text = (
-            "Your subscription plan has been revoked by the admin.\n"
-            "You will no longer be able to access the channel.\n\n"
-            "If you want to subscribe again or contact admin, tap below:"
-        )
+        msg_text = _build_revocation_message()
         if contact_url:
             markup.add(InlineKeyboardButton("Contact Admin", url=contact_url))
         bot.send_message(user_id, msg_text, reply_markup=markup)
     except Exception:
         pass
+
+
+def _build_revocation_message():
+    return (
+        "Your subscription plan has been revoked by the admin.\n"
+        "You will no longer be able to access the channel.\n\n"
+        "If you want to subscribe again or contact admin, tap below:"
+    )
 
 def setup_commands():
     """Registers the '/' command menu in Telegram — a different list for the admin vs everyone else."""
@@ -5516,6 +5543,32 @@ def _message_test_user_details(user_id):
         return {}
 
 
+def _build_trial_activated_message(channel_name, duration, expiry_text, invite_note):
+    return (
+        f"🎁 <b>Free trial activated!</b>\n\n"
+        f"😍 Channel: {escape_markdown(channel_name)}\n"
+        f"⏱ Duration: {format_label(duration)}\n"
+        f"⌛ Expires: {expiry_text}\n\n"
+        f"Tap below to join. {invite_note}"
+    )
+
+
+def _build_payment_approved_message(title, result_lines, footer):
+    return f"{title}\n\n" + "\n\n".join(result_lines) + f"\n\n{footer}"
+
+
+def _build_payment_rejected_message(is_offer=False):
+    if is_offer:
+        return "❌ Your offer payment could not be verified. Please contact the admin."
+    return "❌ Your payment could not be verified. Please contact the admin for help."
+
+
+def _build_receipt_pending_message(is_offer=False):
+    if is_offer:
+        return "✅ Offer receipt sent for admin approval. Please wait."
+    return "✅ Receipt sent for verification!\n\nSit tight — admin will approve it in 5-10 mins ⏳"
+
+
 def _show_message_test_menu(chat_id, message_id=None):
     target_id = _get_message_test_target_user_id()
     markup = InlineKeyboardMarkup()
@@ -5534,8 +5587,9 @@ def _show_message_test_menu(chat_id, message_id=None):
     text = (
         "🧪 <b>Message Tester</b>\n\n"
         f"{status}\n\n"
-        "Tap <b>Send Demo Messages</b> to run a one-time preview of the bot's current user screens, built with "
-        "the same message builders used in normal flows. It uses the configured groups, trials, prices, and button styles. "
+        "Tap <b>Send Demo Messages</b> to run a one-time preview of user screens and lifecycle notices, built with "
+        "the same message builders used in normal flows. It includes reminders, expiry, payment, outage/backup, and new-group messages. "
+        "The screen examples use one configured premium group and one free group, with current offers and plans. "
         "Demo buttons are disabled, so they cannot start a purchase or claim a trial. Reply to any demo message with "
         "feedback and I will forward it to the admin. No messages sent to other users are copied. "
         "The tester must have started this bot first."
@@ -5653,9 +5707,7 @@ def _demo_safe_markup(markup):
             for button in row:
                 style = getattr(button, "style", None)
                 rich_style = getattr(button, "_rich_style_override", None)
-                if getattr(button, "url", None):
-                    clone = InlineKeyboardButton(button.text, url=button.url, style=style)
-                elif getattr(button, "callback_data", None):
+                if getattr(button, "url", None) or getattr(button, "callback_data", None):
                     clone = InlineKeyboardButton(button.text, callback_data="message_test_demo_noop", style=style)
                 else:
                     continue
@@ -5671,7 +5723,7 @@ def _demo_safe_markup(markup):
 
 
 def _build_message_test_demo_samples(target_id):
-    """Build a representative demo pack using the same builders as live user flows."""
+    """Build UI and lifecycle examples from the same builders used in live flows."""
     samples = []
     tester = _message_test_user_details(target_id)
     main_text, main_markup = build_main_menu(
@@ -5679,11 +5731,128 @@ def _build_message_test_demo_samples(target_id):
         first_name=tester.get("first_name"),
     )
     samples.append(("Welcome and home menu", main_text, main_markup))
+    force_join_text, force_join_markup = _build_force_join_block(
+        get_force_join_settings(), target_id,
+        tester.get("first_name") or tester.get("username") or "Tester",
+    )
+    samples.append(("Force-join gate", force_join_text, force_join_markup))
+
+    paid_channels = get_sorted_channels(ADMIN_ID, include_free=False)
+    free_channels = get_free_channels(ADMIN_ID)
+    demo_channel = next(iter(paid_channels), None) or next(iter(free_channels), None)
+    demo_name = _minimal_message_text(demo_channel.get("name")) if demo_channel else "Example Group"
+    demo_channel_id = int(demo_channel.get("channel_id", 123456789)) if demo_channel else 123456789
+
+    # Product and lifecycle messages are rendered from the same text builders
+    # used by scheduled jobs and event handlers. All example action buttons are
+    # replaced by inert demo buttons before sending.
+    demo_button = lambda label, style=None: InlineKeyboardMarkup().add(
+        InlineKeyboardButton(label, callback_data="message_test_demo_noop", style=style)
+    )
+    cart_items = [
+        {"name": demo_name, "channel_id": demo_channel_id, "t": "30 days", "price": 499},
+        {"name": "Second example group", "channel_id": demo_channel_id + 1, "t": "30 days", "price": 299},
+    ]
+    samples.append((
+        "Abandoned cart reminder",
+        _build_abandoned_cart_nudge(cart_items, 798),
+        demo_button("🛒 View Cart", "success"),
+    ))
+    for label, seconds, weekly, trial in (
+        ("Plan expires in a week", 7 * 24 * 3600, True, False),
+        ("Plan expires in 24 hours", 24 * 3600, False, False),
+        ("Plan expires in one hour", 3600, False, False),
+        ("Free trial expires soon", 3600, False, True),
+    ):
+        samples.append((
+            label,
+            _build_expiry_reminder_message(demo_name, seconds, is_trial=trial, is_weekly=weekly),
+            demo_button("🔄 Renew Now", "success"),
+        ))
+    samples.append(("Plan expired", _build_expired_subscription_message(), demo_button("🔄 Re-join / Renew", "success")))
+    samples.append(("Subscription revoked", _build_revocation_message(), demo_button("📞 Contact Admin")))
+    samples.append((
+        "Come-back reminder",
+        _build_winback_message(demo_name),
+        demo_button("🔄 Come Back", "success"),
+    ))
+    samples.append((
+        "Unavailable group apology",
+        _build_channel_unavailable_notice(demo_name),
+        demo_button("Contact Admin"),
+    ))
+    samples.append((
+        "Backup group ready",
+        _build_backup_available_notice(demo_name),
+        demo_button("Join Backup Group", "success"),
+    ))
+    samples.append((
+        "Group restored from waitlist",
+        _build_waitlist_available_notice(demo_name),
+        demo_button("😍 View Channel", "success"),
+    ))
+    paid_example = {"name": demo_name, "is_free": False}
+    free_example = {"name": demo_name, "is_free": True}
+    samples.append((
+        "New paid group announcement",
+        _build_new_channel_announcement(paid_example, []),
+        demo_button("Join", "success"),
+    ))
+    samples.append((
+        "New group announcement with a free trial",
+        _build_new_channel_announcement(paid_example, [{"duration_minutes": 3 * 24 * 60}]),
+        demo_button("Join", "success"),
+    ))
+    samples.append((
+        "New free group announcement",
+        _build_new_channel_announcement(free_example, []),
+        demo_button("Join Now", "success"),
+    ))
+    samples.append((
+        "Free trial activated",
+        _build_trial_activated_message(
+            demo_name, 30 * 24 * 60,
+            (datetime.now() + timedelta(days=30)).strftime('%Y-%m-%d %H:%M'),
+            "Your invite is single-use and expires with the trial.",
+        ),
+        demo_button("🔗 Join Now", "success"),
+    ))
+    samples.append((
+        "Free group join link ready",
+        _build_free_group_access_message(demo_name),
+        demo_button("🔗 Join Group", "success"),
+    ))
+    samples.append((
+        "Payment receipt pending",
+        _build_receipt_pending_message(),
+        demo_button("Contact Admin"),
+    ))
+    samples.append((
+        "Offer receipt pending",
+        _build_receipt_pending_message(is_offer=True),
+        demo_button("Contact Admin"),
+    ))
+    approved_lines = [f"• {demo_name} — 30 days"]
+    samples.append((
+        "Payment approved",
+        _build_payment_approved_message(
+            "🥳 *Payment Approved!*", approved_lines,
+            "⚠️ Access expires according to each plan (unless marked Lifetime).\n\nTap below to join:",
+        ),
+        demo_button("🔗 Join Now", "success"),
+    ))
+    samples.append((
+        "Offer payment approved",
+        _build_payment_approved_message("🥳 *Offer Payment Approved!*", approved_lines, "Tap below to join:"),
+        demo_button("🔗 Join Now", "success"),
+    ))
+    samples.append(("Payment rejected", _build_payment_rejected_message(), demo_button("📞 Contact Admin")))
+    samples.append(("Offer payment rejected", _build_payment_rejected_message(is_offer=True), demo_button("📞 Contact Admin")))
 
     offer_text, offer_markup = _build_user_bundle_list()
     samples.append(("Offers list", offer_text, offer_markup))
     try:
-        for bundle in offer_bundles_col.find({"admin_id": ADMIN_ID, "enabled": True}).sort("created_at", 1):
+        for bundle in offer_bundles_col.find({"admin_id": ADMIN_ID, "enabled": True}).sort("created_at", 1).limit(1):
             included_channels = _bundle_channels(bundle)
             chunks = _bundle_detail_chunks(bundle, included_channels)
             bundle_markup = InlineKeyboardMarkup()
@@ -5709,14 +5878,15 @@ def _build_message_test_demo_samples(target_id):
         if channel_text and channel_markup:
             samples.append(("Premium group list", channel_text, channel_markup))
         channels = get_sorted_channels(ADMIN_ID, include_free=False)
-        for channel in channels:
+        if channels:
+            channel = channels[0]
             plan_text, plan_markup = _build_plan_selection(channel, demo_user_id)
             samples.append((f"Plans and trials · {channel.get('name', 'Group')}", plan_text, plan_markup))
 
         free_text, free_markup = build_free_group_list(demo_user_id)
         if free_text and free_markup:
             samples.append(("Free group list", free_text, free_markup))
-        for channel in get_free_channels(ADMIN_ID):
+        for channel in get_free_channels(ADMIN_ID)[:1]:
             join_text, join_markup = build_free_group_join(channel, demo_user_id)
             samples.append((f"Free group details · {channel.get('name', 'Group')}", join_text, join_markup))
 
@@ -5749,10 +5919,11 @@ def _send_message_test_demo(chat_id, message_id=None):
             samples = _build_message_test_demo_samples(target_id)
             bot.send_message(
                 target_id,
-                f"🧪 <b>Bot demo run</b>\n\n{len(samples)} sample screens built from the current bot configuration. "
+                f"🧪 <b>Bot demo run</b>\n\n{len(samples)} sample screens and notification messages. "
                 "Reply to any message with feedback. Demo action buttons are disabled.",
                 parse_mode="HTML", vanish_delay=None,
             )
+            time.sleep(1.05)
             for index, (label, text, markup) in enumerate(samples, start=1):
                 safe_markup = _demo_safe_markup(markup)
                 demo_text = f"<i>DEMO {index} · {escape(label)}</i>\n\n{text or ''}"
@@ -6929,13 +7100,7 @@ def _process_trial_claim(call, raw_trial_id):
         if expiry_dt is None else
         "Your invite is single-use and expires with the trial."
     )
-    text = (
-        f"🎁 <b>Free trial activated!</b>\n\n"
-        f"😍 Channel: {escape_markdown(ch_name)}\n"
-        f"⏱ Duration: {format_label(trial['duration_minutes'])}\n"
-        f"⌛ Expires: {expiry_text}\n\n"
-        f"Tap below to join. {invite_note}"
-    )
+    text = _build_trial_activated_message(ch_name, trial['duration_minutes'], expiry_text, invite_note)
     join_markup = InlineKeyboardMarkup().add(
         InlineKeyboardButton("🔗 Join Now", url=link_str)
     )
@@ -8751,7 +8916,7 @@ def _notify_waitlist(ch_id, ch_name):
                 markup.add(InlineKeyboardButton("😍 View Channel", url=link))
             bot.send_message(
                 doc['user_id'],
-                f"🔔 Good news! *{ch_name}* is back!\n\nTap below to check out the plans and grab a subscription.",
+                _build_waitlist_available_notice(ch_name),
                 reply_markup=markup, parse_mode="Markdown", vanish_delay=None)
             notified += 1
         except Exception:
@@ -9572,7 +9737,7 @@ def receive_bundle_screenshot(message, token):
         admin_msg = bot.send_photo(ADMIN_ID, doc['screenshot_file_id'], caption=caption, reply_markup=markup, parse_mode='Markdown', vanish_delay=None)
     except Exception:
         admin_msg = bot.send_message(ADMIN_ID, caption, reply_markup=markup, parse_mode='Markdown', vanish_delay=None)
-    conf = bot.send_message(message.chat.id, "✅ Offer receipt sent for admin approval. Please wait.", vanish_delay=None)
+    conf = bot.send_message(message.chat.id, _build_receipt_pending_message(is_offer=True), vanish_delay=None)
     pending_review_messages[token] = {'user_chat_id': message.chat.id, 'user_msg_id': conf.message_id,
                                       'admin_chat_id': ADMIN_ID, 'admin_msg_id': getattr(admin_msg, 'message_id', None)}
 
@@ -9590,7 +9755,7 @@ def bundle_reject_handler(call):
         try:
             bot.send_message(
                 doc['user_id'],
-                "❌ Your offer payment could not be verified. Please contact the admin.",
+                _build_payment_rejected_message(is_offer=True),
                 reply_markup=user_markup if contact_url else None,
                 vanish_delay=None,
             )
@@ -9677,7 +9842,7 @@ def bundle_approve_handler(call):
     if result_lines:
         bot.send_message(
             user_id,
-            "🥳 *Offer Payment Approved!*\n\n" + "\n\n".join(result_lines) + "\n\nTap below to join:",
+            _build_payment_approved_message("🥳 *Offer Payment Approved!*", result_lines, "Tap below to join:"),
             reply_markup=join_markup, parse_mode='Markdown', vanish_delay=None,
         )
     if errors:
@@ -9788,7 +9953,7 @@ def receive_cart_screenshot(message, token):
     u_markup = InlineKeyboardMarkup()
     if contact_url:
         u_markup.add(InlineKeyboardButton("📞 𝘾𝙤𝙣𝙩𝙖𝙘𝙩 𝘼𝙙𝙢𝙞𝙣", url=contact_url))
-    conf_msg = bot.send_message(message.chat.id, "✅ Receipt sent for verification!\n\nSit tight — admin will approve it in 5-10 mins ⏳", reply_markup=u_markup, vanish_delay=None)
+    conf_msg = bot.send_message(message.chat.id, _build_receipt_pending_message(), reply_markup=u_markup, vanish_delay=None)
     pending_review_messages[token] = {
         'user_chat_id': message.chat.id,
         'user_msg_id': conf_msg.message_id,
@@ -9882,7 +10047,7 @@ def cout_reject_handler(call):
         try:
             bot.send_message(
                 doc['user_id'],
-                "❌ Your payment could not be verified. Please contact the admin for help.",
+                _build_payment_rejected_message(),
                 reply_markup=user_markup if contact_url else None,
                 vanish_delay=None,
             )
@@ -10022,14 +10187,18 @@ def cout_approve_handler(call):
     if result_lines:
         try:
             bot.send_message(u_id,
-                "🥳 *Payment Approved!*\n\n" + "\n\n".join(result_lines) +
-                "\n\n⚠️ Access expires according to each plan (unless marked Lifetime).\n\nTap below to join:",
+                _build_payment_approved_message(
+                    "🥳 *Payment Approved!*", result_lines,
+                    "⚠️ Access expires according to each plan (unless marked Lifetime).\n\nTap below to join:",
+                ),
                 reply_markup=join_markup, parse_mode="Markdown", vanish_delay=None)
         except Exception:
             try:
                 bot.send_message(u_id,
-                    "🥳 Payment Approved!\n\n" + "\n\n".join(result_lines) +
-                    "\n\nAccess expires according to each plan (unless marked Lifetime).\n\nTap below to join:",
+                    _build_payment_approved_message(
+                        "🥳 Payment Approved!", result_lines,
+                        "Access expires according to each plan (unless marked Lifetime).\n\nTap below to join:",
+                    ),
                     reply_markup=join_markup, vanish_delay=None)
             except Exception:
                 pass
@@ -11984,16 +12153,9 @@ def send_abandoned_cart_nudges():
                 items = doc.get('items') or []
                 if not items:
                     continue
-                names = ", ".join(i.get('name', '?') for i in items[:3])
                 total = cart_total(items)
                 discount, grand_total = bundle_discount(items)
-                extra = f"\n🎁 Bundle deal: you save ₹{discount} with 3+ channels!" if discount else ""
-                text = (
-                    "Hey, you left some channels in your cart and never finished checkout. 🛒\n\n"
-                    f"{names}{'…' if len(items) > 3 else ''}\n\n"
-                    f"💰 Total: ₹{grand_total}{extra}\n\n"
-                    "Tap below to review your cart and complete your purchase."
-                )
+                text = _build_abandoned_cart_nudge(items, grand_total, discount)
                 markup = InlineKeyboardMarkup().add(
                     InlineKeyboardButton("🛒 𝙑𝙞𝙚𝙬 𝘾𝙖𝙧𝙩", callback_data="cart_view", style="success")
                 )
@@ -12007,6 +12169,44 @@ def send_abandoned_cart_nudges():
         carts_col.delete_many({"updated_at": {"$lte": stale_cutoff}})
     except Exception:
         pass
+
+
+def _build_abandoned_cart_nudge(items, grand_total, discount=0):
+    names = ", ".join(i.get('name', '?') for i in items[:3])
+    extra = f"\n🎁 Bundle deal: you save ₹{discount} with 3+ channels!" if discount else ""
+    return (
+        "Hey, you left some channels in your cart and never finished checkout. 🛒\n\n"
+        f"{names}{'…' if len(items) > 3 else ''}\n\n"
+        f"💰 Total: ₹{grand_total}{extra}\n\n"
+        "Tap below to review your cart and complete your purchase."
+    )
+
+
+def _build_winback_message(channel_name):
+    return (
+        f"👋 We miss you!\n\n"
+        f"Your subscription to *{channel_name}* lapsed a few days ago. "
+        "Come back and jump right in — plans are still available.\n\n"
+        "*See you there!*"
+    )
+
+
+def _build_expiry_reminder_message(channel_name, remaining_seconds, is_trial=False, is_weekly=False):
+    if is_weekly:
+        lead = "Your access ends in about a week. Renew early to keep your place."
+    elif is_trial:
+        lead = "Upgrade to a paid plan so you don't lose access!"
+    else:
+        lead = "Renew now so you don't lose access!"
+    access_label = "free trial" if is_trial else "subscription"
+    return (
+        f"⏰ *Reminder:* your {access_label} to *{channel_name}* expires in "
+        f"{format_time_left(remaining_seconds)}.\n\n{lead}"
+    )
+
+
+def _build_expired_subscription_message():
+    return "⚠️ Your subscription has expired.\n\nTo join again or renew, please click the button below:"
 
 # --- WIN-BACK FOR EXPIRED USERS ---
 def backfill_expired_subs():
@@ -12068,12 +12268,7 @@ def send_winback_offers():
             if bot_username:
                 rejoin_url = f"https://t.me/{bot_username}?start={ch_id}"
                 markup.add(InlineKeyboardButton("🔄 Come Back", url=rejoin_url, style="success"))
-            body = (
-                f"👋 We miss you!\n\n"
-                f"Your subscription to *{ch_name}* lapsed a few days ago. "
-                f"Come back and jump right in — plans are still available.\n\n"
-                f"*See you there!*"
-            )
+            body = _build_winback_message(ch_name)
             try:
                 bot.send_message(
                     doc['user_id'], body, reply_markup=markup, parse_mode="Markdown",
@@ -12130,7 +12325,7 @@ def kick_expired_users():
             rejoin_url = f"https://t.me/{bot_username}?start={user['channel_id']}" if bot_username else f"https://t.me/{bot_username}"
             markup = InlineKeyboardMarkup().add(InlineKeyboardButton("🔄 Re-join / Renew", url=rejoin_url))
             try:
-                bot.send_message(user['user_id'], "⚠️ Your subscription has expired.\n\nTo join again or renew, please click the button below:", reply_markup=markup)
+                bot.send_message(user['user_id'], _build_expired_subscription_message(), reply_markup=markup)
             except Exception:
                 pass
 
@@ -12155,15 +12350,12 @@ def send_expiry_reminders():
         ch_name = ch['name'] if ch else "your channel"
         rejoin_url = f"https://t.me/{bot_username}?start={user['channel_id']}" if bot_username else f"https://t.me/{bot_username}"
         markup = InlineKeyboardMarkup().add(InlineKeyboardButton("🔄 Renew Now", url=rejoin_url))
-        if flag_field == 'reminded_7d':
-            lead = "Your access ends in about a week. Renew early to keep your place."
-        elif user.get('subscription_type') == 'free_trial':
-            lead = "Upgrade to a paid plan so you don't lose access!"
-        else:
-            lead = "Renew now so you don't lose access!"
-        access_label = "free trial" if user.get('subscription_type') == 'free_trial' else "subscription"
-        body = (f"⏰ *Reminder:* your {access_label} to *{ch_name}* expires in {format_time_left(remaining)}.\n\n"
-                f"{lead}")
+        body = _build_expiry_reminder_message(
+            ch_name,
+            remaining,
+            is_trial=user.get('subscription_type') == 'free_trial',
+            is_weekly=flag_field == 'reminded_7d',
+        )
         try:
             bot.send_message(
                 user['user_id'],
