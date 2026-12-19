@@ -4771,11 +4771,13 @@ def _sanitize_plain_telegram_payload(value, field_name=None):
 _MESSAGE_TEST_SETTING_ID = "outgoing_message_test_user"
 _message_test_target_lock = RLock()
 _message_test_target_user_id = None
+_message_test_active = False
 _message_test_copy_queue = Queue()
 try:
     _saved_message_test_target = settings_col.find_one({"_id": _MESSAGE_TEST_SETTING_ID}) or {}
     _saved_target_id = int(_saved_message_test_target["user_id"])
     _message_test_target_user_id = _saved_target_id if _saved_target_id > 0 else None
+    _message_test_active = bool(_message_test_target_user_id and _saved_message_test_target.get("enabled"))
 except (KeyError, TypeError, ValueError):
     _message_test_target_user_id = None
 except Exception as e:
@@ -4787,21 +4789,33 @@ def _get_message_test_target_user_id():
         return _message_test_target_user_id
 
 
+def _is_message_test_active():
+    with _message_test_target_lock:
+        return bool(_message_test_active and _message_test_target_user_id)
+
+
 def _set_message_test_target_user_id(user_id):
-    global _message_test_target_user_id
+    global _message_test_target_user_id, _message_test_active
     try:
         parsed_id = int(user_id) if user_id else None
     except (TypeError, ValueError):
         parsed_id = None
     with _message_test_target_lock:
         _message_test_target_user_id = parsed_id if parsed_id and parsed_id > 0 else None
+        _message_test_active = False
+
+
+def _set_message_test_active(active):
+    global _message_test_active
+    with _message_test_target_lock:
+        _message_test_active = bool(active and _message_test_target_user_id)
 
 
 def _queue_message_test_copies(token, method_name, params, result):
     """Queue copies of bot messages sent to users for the configured tester."""
     target_user_id = _get_message_test_target_user_id()
     method_name = str(method_name or "")
-    if not target_user_id or not method_name.lower().startswith("send"):
+    if not target_user_id or not _is_message_test_active() or not method_name.lower().startswith("send"):
         return
     if not isinstance(params, dict) or params.get("protect_content"):
         return
@@ -4828,7 +4842,10 @@ def _message_test_copy_worker():
         job = _message_test_copy_queue.get()
         try:
             token, target_user_id, source_chat_id, message_id, reply_markup = job
-            if _get_message_test_target_user_id() != target_user_id:
+            if (
+                _get_message_test_target_user_id() != target_user_id
+                or not _is_message_test_active()
+            ):
                 continue
             copy_params = {
                 "chat_id": target_user_id,
@@ -5590,9 +5607,15 @@ def _show_message_test_menu(chat_id, message_id=None):
         target = _message_test_user_details(target_id)
         username = target.get("username")
         who = f"@{escape(str(username))}" if username else str(target_id)
-        status = f"✅ Active tester: {who} (<code>{target_id}</code>)"
+        status = f"✅ Configured tester: {who} (<code>{target_id}</code>)"
+        if _is_message_test_active():
+            status += "\n🟢 Testing is running"
+            markup.add(InlineKeyboardButton("⏹ Stop Testing", callback_data="admin_mtest_stop"))
+        else:
+            status += "\n⚪ Testing is off"
+            markup.add(InlineKeyboardButton("▶️ Start Testing", callback_data="admin_mtest_start"))
         markup.add(InlineKeyboardButton("🔄 Change Tester", callback_data="admin_mtest_set"))
-        markup.add(InlineKeyboardButton("⏹ Disable Copies", callback_data="admin_mtest_disable"))
+        markup.add(InlineKeyboardButton("🗑 Remove Tester", callback_data="admin_mtest_disable"))
     else:
         status = "⚪ No tester set"
         markup.add(InlineKeyboardButton("🧪 Set Tester User", callback_data="admin_mtest_set"))
@@ -5600,11 +5623,12 @@ def _show_message_test_menu(chat_id, message_id=None):
     text = (
         "🧪 <b>Message Tester</b>\n\n"
         f"{status}\n\n"
-        "When enabled, the tester receives copies of bot messages sent to private users. "
+        "After you tap Start Testing, the tester receives copies of future bot messages sent to private users. "
         "Admin-chat and group/channel messages are excluded. Copies can include personalized "
-        "subscription or payment notices, so choose a trusted tester. High-volume sends may "
-        "arrive in a queue and remain in the tester chat until deleted. Disabling stops future "
-        "copies only. The tester must have started this bot first."
+        "subscription or payment notices, so choose a trusted tester. Reply to any copied message with feedback "
+        "and I will forward it to the admin. High-volume sends may "
+        "arrive in a queue and remain in the tester chat until deleted. Stopping ends future "
+        "copies only, and previous copies remain in that chat. The tester must have started this bot first."
     )
     if message_id:
         edit_menu(chat_id, message_id, text, reply_markup=markup, parse_mode="HTML", delay=None)
@@ -5664,6 +5688,7 @@ def _save_message_test_user(message):
             {"_id": _MESSAGE_TEST_SETTING_ID},
             {"$set": {
                 "user_id": tester_id,
+                "enabled": False,
                 "updated_by": current_admin_id(),
                 "updated_at": datetime.now(),
             }},
@@ -5679,7 +5704,8 @@ def _save_message_test_user(message):
     try:
         bot.send_message(
             tester_id,
-            "🧪 Message testing is enabled. Copies of future bot messages sent to private users will appear here.",
+            "🧪 You are configured as the bot's tester. The admin must tap Start Testing before copies arrive. "
+            "While testing is active, reply directly to any copied message with feedback and I will send it to the admin.",
             vanish_delay=None,
         )
     except Exception as e:
@@ -5696,7 +5722,6 @@ def _save_message_test_user(message):
 
 
 def _disable_message_test_user(chat_id, message_id=None):
-    global _message_test_target_user_id
     try:
         settings_col.delete_one({"_id": _MESSAGE_TEST_SETTING_ID})
     except Exception as e:
@@ -5704,8 +5729,86 @@ def _disable_message_test_user(chat_id, message_id=None):
         send_admin_reply("❌ Couldn't disable message testing.")
         return
     _set_message_test_target_user_id(None)
+    _set_message_test_active(False)
     send_admin_reply("✅ Message-test copies disabled.")
     _show_message_test_menu(chat_id, message_id)
+
+
+def _set_message_test_session(chat_id, message_id, active):
+    target_id = _get_message_test_target_user_id()
+    if not target_id:
+        send_admin_reply("❌ Set a testing user before starting a test session.")
+        _show_message_test_menu(chat_id, message_id)
+        return
+    try:
+        settings_col.update_one(
+            {"_id": _MESSAGE_TEST_SETTING_ID},
+            {"$set": {
+                "enabled": bool(active),
+                "updated_by": current_admin_id(),
+                "updated_at": datetime.now(),
+            }},
+            upsert=True,
+        )
+    except Exception as e:
+        print(f"[message-test] could not update test session: {e}", flush=True)
+        send_admin_reply("❌ Couldn't update the message-testing session.")
+        return
+    _set_message_test_active(active)
+    if active:
+        try:
+            bot.send_message(
+                target_id,
+                "▶️ The admin started a message-testing session. Future bot messages sent to private users will be copied here. "
+                "Reply to a copied message with feedback to send it to the admin.",
+                vanish_delay=None,
+            )
+        except Exception as e:
+            print(f"[message-test] could not notify tester user={target_id}: {e}", flush=True)
+            settings_col.update_one({"_id": _MESSAGE_TEST_SETTING_ID}, {"$set": {"enabled": False}})
+            _set_message_test_active(False)
+            send_admin_reply("❌ I couldn't reach the tester. Ask them to open the bot and press Start again.")
+    else:
+        try:
+            bot.send_message(target_id, "⏹ The message-testing session has ended. No more copies will be sent.", vanish_delay=None)
+        except Exception as e:
+            print(f"[message-test] could not notify tester user={target_id}: {e}", flush=True)
+    _show_message_test_menu(chat_id, message_id)
+
+
+@bot.message_handler(
+    func=lambda message: (
+        message.from_user
+        and int(message.from_user.id) == (_get_message_test_target_user_id() or 0)
+        and getattr(message, "reply_to_message", None) is not None
+        and getattr(getattr(message.reply_to_message, "from_user", None), "is_bot", False)
+    ),
+    content_types=["text"],
+)
+def forward_message_test_feedback(message):
+    tester = message.from_user
+    tester_name = " ".join(filter(None, [getattr(tester, "first_name", None), getattr(tester, "last_name", None)]))
+    if getattr(tester, "username", None):
+        tester_name += f" (@{tester.username})"
+    quoted = getattr(message.reply_to_message, "text", None) or getattr(message.reply_to_message, "caption", None) or "[message without text]"
+    feedback = (getattr(message, "text", None) or "").strip()
+    if not feedback:
+        return
+    body = (
+        "🧪 <b>Message tester feedback</b>\n\n"
+        f"Tester: {escape(tester_name or str(tester.id))} (<code>{tester.id}</code>)\n\n"
+        f"<b>Message checked</b>\n<blockquote>{escape(str(quoted)[:1500])}</blockquote>\n\n"
+        f"<b>Feedback</b>\n{escape(feedback[:2500])}"
+    )
+    sent = False
+    for admin_id in sorted(ADMIN_USER_IDS or {ADMIN_ID}):
+        try:
+            bot.send_message(admin_id, body, parse_mode="HTML", vanish_delay=None)
+            sent = True
+        except Exception as e:
+            print(f"[message-test] couldn't forward tester feedback to admin {admin_id}: {e}", flush=True)
+    if sent:
+        bot.send_message(tester.id, "✅ Feedback sent to the admin.", vanish_delay=None)
 
 
 def _admin_menu_markup():
@@ -5803,6 +5906,10 @@ def admin_menu_action(call):
         _show_message_test_menu(chat_id, call.message.message_id)
     elif action == 'admin_mtest_set':
         _prompt_message_test_user(chat_id, call.message.message_id)
+    elif action == 'admin_mtest_start':
+        _set_message_test_session(chat_id, call.message.message_id, True)
+    elif action == 'admin_mtest_stop':
+        _set_message_test_session(chat_id, call.message.message_id, False)
     elif action == 'admin_mtest_disable':
         _disable_message_test_user(chat_id, call.message.message_id)
     elif action == 'admin_home':
