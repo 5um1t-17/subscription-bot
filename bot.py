@@ -2212,9 +2212,8 @@ _edit_message_text_original = bot.edit_message_text
 
 
 def _send_text_with_rich_buttons(chat_id, text, *args, **kwargs):
-    force_inline_keyboard = kwargs.pop("_force_inline_keyboard", False)
     markup = kwargs.get("reply_markup")
-    if (force_inline_keyboard or InputRichMessage is None or not callable(getattr(bot, "send_rich_message", None))
+    if (InputRichMessage is None or not callable(getattr(bot, "send_rich_message", None))
             or args or not _is_inline_keyboard_menu(markup)):
         return _send_message_with_reactions(chat_id, text, *args, **kwargs)
     rich = _build_rich_input(text, markup, kwargs.get("parse_mode"))
@@ -11721,7 +11720,7 @@ def send_winback_offers():
             markup = InlineKeyboardMarkup()
             if bot_username:
                 rejoin_url = f"https://t.me/{bot_username}?start={ch_id}"
-                markup.add(InlineKeyboardButton("🔄 Come Back", url=rejoin_url))
+                markup.add(InlineKeyboardButton("🔄 Come Back", url=rejoin_url, style="success"))
             body = (
                 f"👋 We miss you!\n\n"
                 f"Your subscription to *{ch_name}* lapsed a few days ago. "
@@ -11731,7 +11730,7 @@ def send_winback_offers():
             try:
                 bot.send_message(
                     doc['user_id'], body, reply_markup=markup, parse_mode="Markdown",
-                    vanish_delay=None, _force_inline_keyboard=True,
+                    vanish_delay=None,
                 )
             except Exception:
                 pass
