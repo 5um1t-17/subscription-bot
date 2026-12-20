@@ -2112,10 +2112,14 @@ def _build_rich_input(text, markup, parse_mode="HTML", media=None, media_kind=No
         return None
     if media is not None:
         media_id = "bot_media"
+        media_spoiler = bool(getattr(media, "has_spoiler", False))
+        spoiler_attr = " tg-spoiler" if media_spoiler else ""
         if media_kind == "photo":
-            media_tag = f'<img src="tg://photo?id={media_id}"/>'
+            media_tag = f'<img src="tg://photo?id={media_id}"{spoiler_attr}/>'
         elif media_kind == "video":
-            media_tag = f'<video src="tg://video?id={media_id}"></video>'
+            media_tag = f'<video src="tg://video?id={media_id}"{spoiler_attr}></video>'
+        elif media_kind == "document":
+            media_tag = f'<tg-document src="tg://document?id={media_id}"></tg-document>'
         else:
             return None
         if content_type == "markdown":
@@ -2138,9 +2142,11 @@ def _edit_rich_media_message(chat_id, message_id, text, markup, media_kind, file
     if InputRichMessage is None or InputRichMessageMedia is None:
         return False
     if media_kind == "photo":
-        media_input = InputMediaPhoto(media=file_id)
+        media_input = InputMediaPhoto(media=file_id, has_spoiler=True)
     elif media_kind == "video":
-        media_input = InputMediaVideo(media=file_id)
+        media_input = InputMediaVideo(media=file_id, has_spoiler=True)
+    elif media_kind == "document":
+        media_input = InputMediaDocument(media=file_id)
     else:
         return False
     rich = _build_rich_input(text, markup, parse_mode, media=media_input, media_kind=media_kind)
@@ -2211,6 +2217,7 @@ def _is_inline_keyboard_menu(markup):
 _send_message_with_reactions = bot.send_message
 _send_photo_with_reactions = bot.send_photo
 _send_video_with_reactions = bot.send_video
+_send_document_with_reactions = bot.send_document
 _reply_to_with_reactions = bot.reply_to
 _edit_message_text_original = bot.edit_message_text
 
@@ -2249,12 +2256,14 @@ def _send_media_with_rich_buttons(media_method, media_kind, original, chat_id, m
             if kwargs.get(key) is not None:
                 media_options[key] = kwargs[key]
         media_input = InputMediaPhoto(media=media, **media_options)
-    else:
+    elif media_kind == "video":
         for key in ("thumbnail", "width", "height", "duration", "supports_streaming",
                     "has_spoiler", "show_caption_above_media", "cover", "start_timestamp"):
             if kwargs.get(key) is not None:
                 media_options[key] = kwargs[key]
         media_input = InputMediaVideo(media=media, **media_options)
+    else:
+        media_input = InputMediaDocument(media=media)
     rich = _build_rich_input(
         caption, markup, kwargs.get("parse_mode"), media=media_input, media_kind=media_kind,
     )
@@ -2327,6 +2336,9 @@ bot.send_photo = lambda chat_id, photo, *args, **kwargs: _send_media_with_rich_b
 )
 bot.send_video = lambda chat_id, video, *args, **kwargs: _send_media_with_rich_buttons(
     "send_video", "video", _send_video_with_reactions, chat_id, video, *args, **kwargs
+)
+bot.send_document = lambda chat_id, document, *args, **kwargs: _send_media_with_rich_buttons(
+    "send_document", "document", _send_document_with_reactions, chat_id, document, *args, **kwargs
 )
 bot.reply_to = _rich_reply_to
 bot.edit_message_text = _edit_text_with_rich_buttons
@@ -2763,13 +2775,51 @@ def _channel_preview_media(ch_data):
             if not isinstance(item, dict) or not item.get('file_id'):
                 continue
             kind = item.get('type')
-            if kind not in ('photo', 'video'):
+            if kind not in ('photo', 'video', 'document'):
                 continue
-            normalized.append({'type': kind, 'file_id': item['file_id']})
+            entry = {'type': kind, 'file_id': item['file_id']}
+            if kind == 'document':
+                if item.get('mime_type'):
+                    entry['mime_type'] = item['mime_type']
+                if item.get('file_name'):
+                    entry['file_name'] = item['file_name']
+            normalized.append(entry)
     if normalized:
         return normalized
     legacy_file_id = ch_data.get('screenshot_file_id')
     return [{'type': 'photo', 'file_id': legacy_file_id}] if legacy_file_id else []
+
+
+def _send_preview_media(chat_id, item, caption, reply_markup=None, parse_mode='HTML'):
+    """Send stored previews with spoiler media and preserve Rich Message buttons."""
+    media_type = item.get('type')
+    file_id = item.get('file_id')
+    options = {
+        'caption': caption,
+        'reply_markup': reply_markup,
+        'parse_mode': parse_mode,
+        # The caller owns the preview's lifetime and schedules deletion where needed.
+        'vanish_delay': None,
+    }
+    if media_type == 'document':
+        # Documents support rich inline buttons, but Telegram exposes no spoiler flag.
+        return bot.send_document(chat_id, file_id, **options)
+    if media_type == 'video':
+        options['has_spoiler'] = True
+        return bot.send_video(chat_id, file_id, **options)
+    options['has_spoiler'] = True
+    return bot.send_photo(chat_id, file_id, **options)
+
+
+def _preview_input_media(media_type, file_id, **options):
+    """Build a carousel item with Telegram's spoiler effect where supported."""
+    media_cls = {
+        'video': InputMediaVideo,
+        'document': InputMediaDocument,
+    }.get(media_type, InputMediaPhoto)
+    if media_type in ('photo', 'video'):
+        options['has_spoiler'] = True
+    return media_cls(file_id, **options)
 
 
 def _send_channel_preview(chat_id, ch_data, text, reply_markup, user_id=None, delay=MENU_VANISH_SECONDS):
@@ -2786,10 +2836,7 @@ def _send_channel_preview(chat_id, ch_data, text, reply_markup, user_id=None, de
         else:
             caption = text
         item = media_items[0]
-        if item['type'] == 'video':
-            msg = bot.send_video(chat_id, item['file_id'], caption=caption, reply_markup=reply_markup, parse_mode='HTML')
-        else:
-            msg = bot.send_photo(chat_id, item['file_id'], caption=caption, reply_markup=reply_markup, parse_mode='HTML', vanish_delay=None)
+        msg = _send_preview_media(chat_id, item, caption, reply_markup, parse_mode='HTML')
         schedule_delete(chat_id, msg.message_id, delay)
         if user_id:
             track_msg(user_id, msg)
@@ -2833,15 +2880,14 @@ def cb_channel_preview_navigation(call):
     )
     caption = f"🎬 Preview {index + 1}/{len(media_items)}\n\n{text}"
     item = media_items[index]
-    media_cls = InputMediaVideo if item['type'] == 'video' else InputMediaPhoto
     try:
-        updated = _edit_rich_media_message(
+        edited_rich = _edit_rich_media_message(
             call.message.chat.id, call.message.message_id, caption, markup,
             item['type'], item['file_id'], parse_mode='HTML',
         )
-        if not updated:
+        if not edited_rich:
             bot.edit_message_media(
-                media=media_cls(item['file_id'], caption=caption, parse_mode='HTML'),
+                media=_preview_input_media(item['type'], item['file_id'], caption=caption, parse_mode='HTML'),
                 chat_id=call.message.chat.id,
                 message_id=call.message.message_id,
                 reply_markup=markup,
@@ -3777,13 +3823,11 @@ def _send_bundle_preview_media(chat_id, bundle, channels):
                 schedule_delete(chat_id, detail_msg.message_id, MENU_VANISH_SECONDS)
 
             first_item = screenshots[0]
-            send_method = bot.send_video if first_item['type'] == 'video' else bot.send_photo
             caption = _bundle_preview_caption(
                 bundle_for_caption, first_item['channel'], 0, len(screenshots)
             )
-            msg = send_method(
-                chat_id, first_item['file_id'], caption=caption,
-                reply_markup=markup, parse_mode="HTML"
+            msg = _send_preview_media(
+                chat_id, first_item, caption, reply_markup=markup, parse_mode="HTML",
             )
             schedule_delete(chat_id, msg.message_id, MENU_VANISH_SECONDS)
             _bundle_nav_state[chat_id] = {
@@ -3881,22 +3925,19 @@ def bundle_nav_handler(call):
     try:
         # Include caption when editing media to preserve offer text
         item = screenshots[new_index]
-        media_cls = InputMediaVideo if item['type'] == 'video' else InputMediaPhoto
-        media = media_cls(
-            item['file_id'],
-            caption=base_text + preview_text,
-            parse_mode="HTML"
-        )
-        updated = _edit_rich_media_message(
+        edited_rich = _edit_rich_media_message(
             chat_id, state['message_id'], base_text + preview_text, markup,
             item['type'], item['file_id'], parse_mode='HTML',
         )
-        if not updated:
+        if not edited_rich:
             bot.edit_message_media(
                 chat_id=chat_id,
                 message_id=state['message_id'],
-                media=media,
-                reply_markup=markup
+                media=_preview_input_media(
+                    item['type'], item['file_id'],
+                    caption=base_text + preview_text, parse_mode='HTML',
+                ),
+                reply_markup=markup,
             )
         bot.answer_callback_query(call.id)
     except Exception as e:
@@ -7765,8 +7806,14 @@ def _preview_upload_entry(message):
     if message.video:
         return {'type': 'video', 'file_id': message.video.file_id}
     document = getattr(message, 'document', None)
-    if document and getattr(document, 'mime_type', '') == 'video/mp4':
-        return {'type': 'video', 'file_id': document.file_id}
+    mime_type = str(getattr(document, 'mime_type', '') or '').lower() if document else ''
+    if document and (mime_type.startswith('image/') or mime_type.startswith('video/')):
+        return {
+            'type': 'document',
+            'file_id': document.file_id,
+            'mime_type': mime_type,
+            'file_name': getattr(document, 'file_name', None),
+        }
     return None
 
 
@@ -7877,7 +7924,7 @@ def save_channel_screenshot(message, ch_id, is_initial=False):
     entry = _preview_upload_entry(message)
     if not entry:
         send_prompt(ADMIN_ID,
-            "❌ Send a photo, MP4 video, or album. Send Done when you've sent all preview media, or /skip to remove it.")
+            "❌ Send a photo or video. For the best quality, send it as a file/document. Send Done when you've sent all preview media, or /skip to remove it.")
         return
 
     group_id = getattr(message, 'media_group_id', None)
@@ -7941,8 +7988,8 @@ def _render_preview_editor(ch_id, chat_id, is_draft=True, message_id=None):
             f"{f'Item {_preview_editor_indices.get(ch_id, 0) + 1}/{len(items)}' if items else 'No media items'}. "
             "Use Previous/Next to review; move or remove the current item, then save.")
 
-    # Use one photo/video message at a time so the navigation and edit buttons
-    # stay attached to the preview instead of appearing in a separate album card.
+    # Use one native media message at a time so the original quality is retained
+    # and navigation/edit buttons remain attached to its preview.
     if message_id:
         try:
             bot.delete_message(chat_id, message_id)
@@ -7953,16 +8000,9 @@ def _render_preview_editor(ch_id, chat_id, is_draft=True, message_id=None):
     try:
         if items:
             item = items[_preview_editor_indices.get(ch_id, 0)]
-            if item['type'] == 'video':
-                preview_msg = bot.send_video(
-                    chat_id, item['file_id'], caption=text, reply_markup=markup,
-                    parse_mode='HTML',
-                )
-            else:
-                preview_msg = bot.send_photo(
-                    chat_id, item['file_id'], caption=text, reply_markup=markup,
-                    parse_mode='HTML', vanish_delay=None,
-                )
+            preview_msg = _send_preview_media(
+                chat_id, item, text, reply_markup=markup, parse_mode='HTML',
+            )
         else:
             preview_msg = bot.send_message(
                 chat_id, text, reply_markup=markup, parse_mode='HTML', vanish_delay=None,
@@ -8160,12 +8200,8 @@ def _build_new_channel_announcement(channel, trials):
 
 def _send_new_channel_announcement(chat_id, channel, text, markup, media=None):
     if media:
-        media_id = media.get("file_id")
         try:
-            if media.get("type") == "video":
-                bot.send_video(chat_id, media_id, caption=text, reply_markup=markup, vanish_delay=None)
-            else:
-                bot.send_photo(chat_id, media_id, caption=text, reply_markup=markup, vanish_delay=None)
+            _send_preview_media(chat_id, media, text, reply_markup=markup, parse_mode='HTML')
             return True
         except Exception as e:
             print(f"[new_channel] preview send failed for user {chat_id}, retrying text-only: {e}", flush=True)
@@ -9776,12 +9812,18 @@ def _send_bundle_preview(chat_id, message_id, bundle, channels):
             # Telegram albums accept at most ten items; split larger previews into albums.
             for start in range(0, len(preview_items), 10):
                 batch = preview_items[start:start + 10]
-                if len(batch) == 1:
-                    ch, item = batch[0]
-                    caption = f"🎉 <b>{escape(bundle.get('title', 'Offer Preview'))}</b>\n\n<b>{escape(ch.get('name', 'Channel'))}</b>"
-                    send_method = bot.send_video if item['type'] == 'video' else bot.send_photo
-                    media_msg = send_method(chat_id, item['file_id'], caption=caption, parse_mode='HTML')
-                    schedule_delete(chat_id, media_msg.message_id, MENU_VANISH_SECONDS)
+                if len(batch) == 1 or any(item.get('type') == 'document' for _, item in batch):
+                    for offset, (ch, item) in enumerate(batch):
+                        caption = (
+                            f"🎉 <b>{escape(bundle.get('title', 'Offer Preview'))}</b>\n\n"
+                            f"<b>{escape(ch.get('name', 'Channel'))}</b>"
+                            if start == 0 and offset == 0 else
+                            f"<b>{escape(ch.get('name', 'Channel'))}</b>"
+                        )
+                        media_msg = _send_preview_media(
+                            chat_id, item, caption, parse_mode='HTML',
+                        )
+                        schedule_delete(chat_id, media_msg.message_id, MENU_VANISH_SECONDS)
                     continue
                 media_group = []
                 for idx, (ch, item) in enumerate(batch):
@@ -9789,8 +9831,10 @@ def _send_bundle_preview(chat_id, message_id, bundle, channels):
                     if start == 0 and idx == 0:
                         caption = (f"🎉 <b>{escape(bundle.get('title', 'Offer Preview'))}</b>\n\n"
                                    f"<b>Included channels:</b> {len(channels)}\n\nSwipe to see previews 👇")
-                    media_cls = InputMediaVideo if item['type'] == 'video' else InputMediaPhoto
-                    media_group.append(media_cls(item['file_id'], caption=caption, parse_mode='HTML' if caption else None))
+                    media_group.append(_preview_input_media(
+                        item['type'], item['file_id'], caption=caption,
+                        parse_mode='HTML' if caption else None,
+                    ))
                 for media_msg in bot.send_media_group(chat_id, media_group):
                     schedule_delete(chat_id, media_msg.message_id, MENU_VANISH_SECONDS)
             
