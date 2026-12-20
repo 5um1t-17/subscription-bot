@@ -2593,6 +2593,11 @@ def format_label(total_minutes):
     if mins: parts.append(f"{mins}m")
     return " ".join(parts) if parts else "0m"
 
+
+def _free_trial_display_name(duration_minutes):
+    """Free-trial titles are fixed to their configured duration."""
+    return f"Free trial - {format_label(duration_minutes)}"
+
 def _to_bold_serif(text):
     """Use Unicode bold serif letters to approximate a Times-style channel name."""
     styled = []
@@ -2714,7 +2719,7 @@ def _build_plan_selection(ch_data, user_id=None):
     try:
         for tr in free_trials_col.find({"channel_id": ch_data['channel_id'], "enabled": True}).sort("created_at", 1):
             markup.add(InlineKeyboardButton(
-                f"🎁 {tr['name']} — FREE",
+                f"🎁 {_free_trial_display_name(tr.get('duration_minutes'))} — FREE",
                 callback_data=f"trialclaim_{tr['trial_id']}",
                 style="success",
             ))
@@ -6467,8 +6472,8 @@ def _render_trials_list(chat_id, message_id, ch_id):
     markup = InlineKeyboardMarkup()
     for tr in trials:
         status = "🟢" if tr.get('enabled') else "🔴"
-        label = tr.get('name') or 'Unnamed'
-        markup.add(InlineKeyboardButton(f"{status} {label} ({format_label(tr.get('duration_minutes'))})",
+        label = _free_trial_display_name(tr.get('duration_minutes'))
+        markup.add(InlineKeyboardButton(f"{status} {label}",
                                         callback_data=f"trial_{tr['trial_id']}"))
     markup.add(InlineKeyboardButton("➕ Add Free Trial", callback_data=f"trialadd_{ch_id}"))
     markup.add(InlineKeyboardButton("⬅️ Back", callback_data=f"manage_{ch_id}"))
@@ -6489,7 +6494,6 @@ def _render_trial_detail(chat_id, message_id, trial_id):
     ch = channels_col.find_one({"channel_id": ch_id})
     ch_name = ch['name'] if ch else str(ch_id)
     markup = InlineKeyboardMarkup()
-    markup.add(InlineKeyboardButton("✏️ Edit Name", callback_data=f"trialname_{trial_id}"))
     markup.add(InlineKeyboardButton("⏱ Edit Duration", callback_data=f"trialdur_{trial_id}"))
     if trial.get('enabled'):
         markup.add(InlineKeyboardButton("🔴 Disable", callback_data=f"trialoff_{trial_id}"))
@@ -6504,7 +6508,7 @@ def _render_trial_detail(chat_id, message_id, trial_id):
     updated = trial.get('updated_at')
     updated_str = updated.strftime("%Y-%m-%d") if updated else "?"
     edit_menu(chat_id, message_id,
-              f"🎁 *{escape_markdown(trial.get('name') or 'Unnamed')}*\n\n"
+              f"🎁 *{escape_markdown(_free_trial_display_name(trial.get('duration_minutes')))}*\n\n"
               f"😍 Channel: {escape_markdown(ch_name)}\n"
               f"⏱ Duration: {format_label(trial.get('duration_minutes'))}\n"
               f"Status: {status}\n"
@@ -6570,18 +6574,8 @@ def _trial_add_duration(message, ch_id):
         msg = send_prompt(ADMIN_ID, "❌ Invalid duration. Use `Days:Hours:Mins` or `lifetime`, e.g. `3:0:0`. Send /cancel to abort.", parse_mode="Markdown")
         bot.register_next_step_handler(msg, _trial_add_duration, ch_id)
         return
-    msg = send_prompt(ADMIN_ID, "Now send the display *name* for this free trial, e.g. `Free 3 Days`.", parse_mode="Markdown")
-    bot.register_next_step_handler(msg, _trial_add_name, ch_id, "lifetime" if t == "lifetime" else int(t))
-
-def _trial_add_name(message, ch_id, duration_minutes):
-    if message.text and message.text.strip().lower() in ('/cancel', 'cancel', '/stop', 'stop'):
-        send_admin_reply("❌ Free trial creation cancelled.")
-        return
-    name = (message.text or '').strip()
-    if not name:
-        msg = send_prompt(ADMIN_ID, "❌ Name can't be empty. Send the display name, e.g. `Free 3 Days`.")
-        bot.register_next_step_handler(msg, _trial_add_name, ch_id, duration_minutes)
-        return
+    duration_minutes = "lifetime" if t == "lifetime" else int(t)
+    name = _free_trial_display_name(duration_minutes)
     trial_id = secrets.token_hex(4)
     now = datetime.now()
     try:
@@ -6597,32 +6591,9 @@ def _trial_add_name(message, ch_id, duration_minutes):
     except DuplicateKeyError:
         send_admin_reply("❌ Could not create the trial (ID collision). Please try again.")
         return
-    send_admin_reply(f"✅ Free trial created: *{escape_markdown(name)}* — {format_label(duration_minutes)}\n\n"
+    send_admin_reply(f"✅ Free trial created: *{escape_markdown(name)}*\n\n"
                      f"It is enabled by default. Manage it from the channel's 🎁 Free Trials menu.",
                      parse_mode="Markdown")
-
-@bot.callback_query_handler(func=lambda call: call.data.startswith('trialname_'))
-def cb_trial_edit_name(call):
-    if not _require_admin(call):
-        return
-    bot.answer_callback_query(call.id)
-    trial_id = _safe_trial_id(call.data.split('_', 1)[1])
-    trial = free_trials_col.find_one({"trial_id": trial_id}) if trial_id else None
-    if not trial:
-        send_admin_reply("❌ Free trial not found.")
-        return
-    msg = send_prompt(ADMIN_ID,
-        f"Send the new display name for this free trial (currently *{escape_markdown(trial.get('name') or 'Unnamed')}*).",
-        parse_mode="Markdown")
-    bot.register_next_step_handler(msg, _trial_save_name, trial_id)
-
-def _trial_save_name(message, trial_id):
-    name = (message.text or '').strip()
-    if not name:
-        send_admin_reply("❌ Name can't be empty.")
-        return
-    free_trials_col.update_one({"trial_id": trial_id}, {"$set": {"name": name, "updated_at": datetime.now()}})
-    send_admin_reply(f"✅ Trial name updated to *{escape_markdown(name)}*.", parse_mode="Markdown")
 
 @bot.callback_query_handler(func=lambda call: call.data.startswith('trialdur_'))
 def cb_trial_edit_duration(call):
@@ -6646,8 +6617,13 @@ def _trial_save_duration(message, trial_id):
     except Exception:
         send_admin_reply("❌ Invalid duration. Use `Days:Hours:Mins` or `lifetime`, e.g. `3:0:0`.")
         return
+    duration_minutes = "lifetime" if t == "lifetime" else int(t)
     free_trials_col.update_one({"trial_id": trial_id},
-                               {"$set": {"duration_minutes": "lifetime" if t == "lifetime" else int(t), "updated_at": datetime.now()}})
+                               {"$set": {
+                                   "duration_minutes": duration_minutes,
+                                   "name": _free_trial_display_name(duration_minutes),
+                                   "updated_at": datetime.now(),
+                               }})
     send_admin_reply(f"✅ Trial duration updated to {format_label(t)}.")
 
 @bot.callback_query_handler(func=lambda call: call.data.startswith('trialon_'))
@@ -6686,7 +6662,7 @@ def cb_trial_stats(call):
     pending = free_trial_claims_col.count_documents(
         {"trial_plan_id": trial_id, "status": {"$in": ["pending", "granting", "grant_failed"]}})
     send_admin_reply(
-        f"📊 *Trial Stats: {escape_markdown(trial.get('name') or 'Unnamed')}*\n\n"
+        f"📊 *Trial Stats: {escape_markdown(_free_trial_display_name(trial.get('duration_minutes')))}*\n\n"
         f"🧾 Total claimed (ever): {total}\n"
         f"🟢 Currently active: {active}\n"
         f"⏳ Pending / activating: {pending}\n"
@@ -6708,7 +6684,7 @@ def cb_trial_delete(call):
     markup.add(InlineKeyboardButton("✅ Yes, Delete", callback_data=f"trialdelconf_{trial_id}"))
     markup.add(InlineKeyboardButton("❌ Cancel", callback_data=f"trial_{trial_id}"))
     edit_menu(call.message.chat.id, call.message.message_id,
-              f"⚠️ Delete free trial *{escape_markdown(trial.get('name') or 'Unnamed')}*?\n\n"
+              f"⚠️ Delete free trial *{escape_markdown(_free_trial_display_name(trial.get('duration_minutes')))}*?\n\n"
               f"Existing claims will be kept permanently (one-trial-ever rule). Active trial "
               f"subscribers keep the access period they were granted.",
               reply_markup=markup, parse_mode="Markdown")
@@ -8148,7 +8124,7 @@ def _save_initial_channel_trial(message, ch_id):
             {"trial_id": trial_id},
             {
                 "$set": {
-                    "channel_id": int(ch_id), "name": "Free Trial",
+                    "channel_id": int(ch_id), "name": _free_trial_display_name(duration),
                     "duration_minutes": "lifetime" if duration == "lifetime" else int(duration),
                     "enabled": True, "updated_at": now,
                 },
@@ -8195,6 +8171,60 @@ def _send_new_channel_announcement(chat_id, channel, text, markup, media=None):
             print(f"[new_channel] preview send failed for user {chat_id}, retrying text-only: {e}", flush=True)
     bot.send_message(chat_id, text, reply_markup=markup, vanish_delay=None)
     return True
+
+
+def _build_group_new_channel_markup(channel, bot_username):
+    """Link group readers into the bot's private flow rather than editing a shared post."""
+    markup = InlineKeyboardMarkup()
+    if bot_username:
+        channel_id = int(channel["channel_id"])
+        label = "Join Now" if channel.get("is_free") else "Join"
+        markup.add(InlineKeyboardButton(
+            label,
+            url=f"https://t.me/{bot_username}?start={channel_id}",
+            style="success",
+        ))
+    return markup
+
+
+def _tracked_group_announcement_targets(bot_user_id):
+    """Return active group chats where Telegram confirms the bot can still post."""
+    targets = {}
+    try:
+        tracked = tracked_chats_col.find({
+            "active": True,
+            "type": {"$in": ["group", "supergroup"]},
+        })
+        for doc in tracked:
+            try:
+                chat_id = int(doc.get("chat_id"))
+            except (TypeError, ValueError):
+                continue
+            if chat_id in targets:
+                continue
+            try:
+                member = bot.get_chat_member(chat_id, int(bot_user_id))
+                status = getattr(member, "status", "")
+                can_post = status in ("creator", "administrator", "member")
+                if status == "restricted":
+                    can_post = bool(
+                        getattr(member, "is_member", False)
+                        and getattr(member, "can_send_messages", False)
+                    )
+                if can_post:
+                    targets[chat_id] = doc.get("title") or str(chat_id)
+                elif status in ("left", "kicked"):
+                    untrack_chat(chat_id)
+            except telebot.apihelper.ApiTelegramException as e:
+                if _is_definitive_chat_access_error(e):
+                    untrack_chat(chat_id)
+                else:
+                    print(f"[new_channel] couldn't verify group {chat_id}: {e}", flush=True)
+            except Exception as e:
+                print(f"[new_channel] couldn't verify group {chat_id}: {e}", flush=True)
+    except Exception as e:
+        print(f"[new_channel] couldn't load tracked announcement groups: {e}", flush=True)
+    return targets
 
 
 def _announce_new_channel_to_users(ch_id):
@@ -8298,6 +8328,45 @@ def _announce_new_channel_to_users_worker_inner(ch_id):
                     failures.append(f"{user_id}: {e}")
                 break
 
+    private_sent = sent
+    private_failed = failed
+    group_sent = group_failed = 0
+    try:
+        bot_identity = bot.get_me()
+        group_targets = _tracked_group_announcement_targets(bot_identity.id)
+        group_markup = _build_group_new_channel_markup(
+            channel, getattr(bot_identity, "username", None),
+        )
+    except Exception as e:
+        print(f"[new_channel] couldn't prepare group announcement delivery: {e}", flush=True)
+        group_targets = {}
+        group_markup = InlineKeyboardMarkup()
+
+    for group_id in sorted(group_targets):
+        attempts = 0
+        while attempts < 3:
+            attempts += 1
+            try:
+                _send_new_channel_announcement(group_id, channel, text, group_markup, preview)
+                group_sent += 1
+                break
+            except telebot.apihelper.ApiTelegramException as e:
+                if e.error_code == 429 and attempts < 3:
+                    _sleep_retry_after(e)
+                    continue
+                group_failed += 1
+                if len(failures) < 5:
+                    failures.append(f"{group_id} ({group_targets[group_id]}): {e}")
+                break
+            except Exception as e:
+                group_failed += 1
+                if len(failures) < 5:
+                    failures.append(f"{group_id} ({group_targets[group_id]}): {e}")
+                break
+        time.sleep(0.05)
+
+    sent = private_sent + group_sent
+    failed = private_failed + group_failed
     final_status = "sent" if not failed else "sent_with_failures"
     channels_col.update_one(
         {"_id": channel["_id"], "new_channel_announcement_claim": claim_token},
@@ -8306,9 +8375,15 @@ def _announce_new_channel_to_users_worker_inner(ch_id):
             "new_channel_announcement_sent_at": datetime.now(),
             "new_channel_announcement_sent_count": sent,
             "new_channel_announcement_failed_count": failed,
+            "new_channel_announcement_private_sent_count": private_sent,
+            "new_channel_announcement_group_sent_count": group_sent,
+            "new_channel_announcement_group_failed_count": group_failed,
         }, "$unset": {"new_channel_announcement_claim": ""}},
     )
-    report = f"✅ New-channel announcement sent to {sent} user(s). Failed: {failed}."
+    report = (
+        f"✅ New-channel announcement sent to {private_sent} private user(s) and "
+        f"{group_sent} group(s). Failed: {failed}."
+    )
     if failures:
         report += "\n\nFirst failures:\n" + "\n".join(failures)
     send_admin_reply(report)
@@ -8965,12 +9040,17 @@ def cb_channel_order_menu(call):
     _render_channel_order_menu(call)
 
 def _render_channel_order_menu(call):
-    """Shows every channel with ⬆️/⬇️ to move it. Top 3 by position always get a medal
-    and appear first in the list users see — no separate ranking step needed."""
+    _show_channel_order_menu(call.message.chat.id, call.message.message_id)
+
+
+def _show_channel_order_menu(chat_id, message_id):
+    """Render the ordering list with direct position entry and one-step arrows."""
     channels = _ensure_channel_order(ADMIN_ID)
     recent_channel_ids = recently_added_channel_ids(ADMIN_ID)
     n = len(channels)
     markup = InlineKeyboardMarkup()
+    if channels:
+        markup.add(InlineKeyboardButton("🎯 Move by Position", callback_data="chorder_quick"))
     for i, ch in enumerate(channels, start=1):
         markup.row(InlineKeyboardButton(channel_button_label(ch, i, recent_channel_ids), callback_data=f"manage_{ch['channel_id']}"))
         row = []
@@ -8983,8 +9063,93 @@ def _render_channel_order_menu(call):
     markup.add(InlineKeyboardButton("⬅️ Back", callback_data="back_channels"))
     markup.add(InlineKeyboardButton("✖️ Close", callback_data="ui_close"))
 
-    text = "🔀 *Reorder Channels*\n\nUse ⬆️/⬇️ to move a channel. Top 3 always get a medal and show first to users." if channels else "No channels found yet."
-    edit_menu(call.message.chat.id, call.message.message_id, text, reply_markup=markup, parse_mode="Markdown")
+    text = (
+        "🔀 *Reorder Channels*\n\n"
+        "For a fast move, tap *Move by Position* and send the current and target positions, such as `50 12`. "
+        "The arrows are still available for one-position adjustments. Top 3 always get a medal and show first to users."
+        if channels else "No channels found yet."
+    )
+    edit_menu(chat_id, message_id, text, reply_markup=markup, parse_mode="Markdown")
+
+
+@bot.callback_query_handler(func=lambda call: call.data == "chorder_quick")
+def cb_channel_quick_reorder(call):
+    if not _require_admin(call):
+        return
+    channels = _ensure_channel_order(ADMIN_ID)
+    if not channels:
+        bot.answer_callback_query(call.id, "There are no channels to reorder.")
+        return
+    bot.answer_callback_query(call.id)
+    prompt = send_prompt(
+        call.message.chat.id,
+        f"Send the current position and new position, separated by a space. For example, `50 12` moves the 50th item to 12th.\n"
+        f"Valid positions are 1–{len(channels)}. Send /cancel to stop.",
+        parse_mode="Markdown",
+    )
+    bot.register_next_step_handler(
+        prompt, _save_channel_quick_reorder,
+        call.message.chat.id, call.message.message_id, call.from_user.id, prompt.message_id,
+    )
+
+
+def _save_channel_quick_reorder(message, panel_chat_id, panel_message_id, expected_admin_id, prompt_message_id):
+    if not message.from_user or int(message.from_user.id) != int(expected_admin_id) or not is_admin_user_id(message.from_user.id):
+        return
+    for old_message_id in (prompt_message_id, getattr(message, "message_id", None)):
+        if old_message_id:
+            try:
+                bot.delete_message(message.chat.id, old_message_id)
+            except Exception:
+                pass
+    raw = (getattr(message, "text", None) or "").strip()
+    if raw.lower() in ("/cancel", "cancel", "/stop", "stop"):
+        send_admin_reply("✅ Channel reorder cancelled. The current order is unchanged.")
+        return
+    match = re.fullmatch(r"\s*(\d+)(?:\s*->\s*|\s+to\s+|,\s*|\s+)(\d+)\s*", raw, re.IGNORECASE)
+    channels = _ensure_channel_order(ADMIN_ID)
+    if not match:
+        prompt = send_prompt(
+            message.chat.id,
+            f"❌ Send two positions like `50 12` or `50 -> 12`. Valid positions are 1–{len(channels)}. Send /cancel to stop.",
+            parse_mode="Markdown",
+        )
+        bot.register_next_step_handler(
+            prompt, _save_channel_quick_reorder,
+            panel_chat_id, panel_message_id, expected_admin_id, prompt.message_id,
+        )
+        return
+    source_position, target_position = map(int, match.groups())
+    if not (1 <= source_position <= len(channels) and 1 <= target_position <= len(channels)):
+        prompt = send_prompt(
+            message.chat.id,
+            f"❌ Both positions must be between 1 and {len(channels)}. Send the positions again or /cancel.",
+            parse_mode="Markdown",
+        )
+        bot.register_next_step_handler(
+            prompt, _save_channel_quick_reorder,
+            panel_chat_id, panel_message_id, expected_admin_id, prompt.message_id,
+        )
+        return
+    if source_position == target_position:
+        send_admin_reply(f"ℹ️ That channel is already in position {target_position}.")
+        _show_channel_order_menu(panel_chat_id, panel_message_id)
+        return
+
+    moved_channel = channels.pop(source_position - 1)
+    channels.insert(target_position - 1, moved_channel)
+    for position, channel in enumerate(channels, start=1):
+        if int(channel.get("order", 0) or 0) != position:
+            channels_col.update_one(
+                {"channel_id": channel["channel_id"]},
+                {"$set": {"order": position}},
+            )
+    send_admin_reply(
+        f"✅ Moved *{escape_markdown(moved_channel.get('name') or 'Channel')}* from position "
+        f"{source_position} to {target_position}.",
+        parse_mode="Markdown",
+    )
+    _show_channel_order_menu(panel_chat_id, panel_message_id)
 
 @bot.callback_query_handler(func=lambda call: call.data.startswith('chmove_'))
 def cb_channel_move(call):
