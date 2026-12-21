@@ -1751,7 +1751,10 @@ def _joined_via_free_access(update, user):
 
     incoming_invite = getattr(update, "invite_link", None)
     incoming_invite = getattr(incoming_invite, "invite_link", incoming_invite)
-    expected_invite = sub.get("invite_link")
+    expected_invites = set()
+    if sub.get("invite_link"):
+        expected_invites.add(sub["invite_link"])
+    expected_invites.update(link for link in (sub.get("invite_links") or []) if link)
     trial = None
     if sub.get("subscription_type") == "free_trial":
         claim = free_trial_claims_col.find_one({
@@ -1760,14 +1763,15 @@ def _joined_via_free_access(update, user):
             "status": "active",
         })
         if claim:
-            expected_invite = claim.get("invite_link") or expected_invite
+            if claim.get("invite_link"):
+                expected_invites.add(claim["invite_link"])
             trial = free_trials_col.find_one({"trial_id": claim.get("trial_id")})
 
     # ChatMemberUpdated normally includes the invite used. If both sides provide
     # one, require an exact match so unrelated joins aren't reported as free access.
-    if expected_invite and incoming_invite and expected_invite != incoming_invite:
+    if expected_invites and incoming_invite and incoming_invite not in expected_invites:
         return None
-    return channel, sub, trial
+    return channel, sub, trial, incoming_invite
 
 
 def _notify_admin_of_free_access_join(update, user):
@@ -1776,9 +1780,16 @@ def _notify_admin_of_free_access_join(update, user):
         matched = _joined_via_free_access(update, user)
         if not matched:
             return
-        channel, sub, trial = matched
+        channel, sub, trial, incoming_invite = matched
         chat_id = int(update.chat.id)
         user_id = int(user.id)
+        if incoming_invite:
+            try:
+                # Make every bot-issued access link one-use in practice. Revoking
+                # the exact link on join keeps it unusable after a later kick.
+                bot.revoke_chat_invite_link(chat_id, incoming_invite)
+            except Exception as e:
+                print(f"[free_join_notice] invite revoke failed chat={chat_id} user={user_id}: {e}", flush=True)
         event_date = getattr(update, "date", None)
         if hasattr(event_date, "timestamp"):
             event_timestamp = int(event_date.timestamp())
@@ -3656,6 +3667,7 @@ def free_group_join_handler(call):
         expiry_ts = (now + timedelta(minutes=expiry_raw)).timestamp()
     else:
         expiry_ts = None
+    existing = users_col.find_one({"user_id": user_id, "channel_id": ch_id})
     try:
         invite_link = bot.create_chat_invite_link(ch_id, member_limit=1, expire_date=int(expiry_ts) if expiry_ts else None)
         link = invite_link.invite_link
@@ -3663,14 +3675,13 @@ def free_group_join_handler(call):
         print(f"[free_group_join] create invite error: {e}")
         edit_menu(call.message.chat.id, call.message.message_id, "❌ Couldn't create invite link. Please try again later.", reply_markup=None, message_obj=call.message)
         return
-    existing = users_col.find_one({"user_id": user_id, "channel_id": ch_id})
     if existing:
         users_col.update_one({"_id": existing["_id"]}, {"$set": {
             "expiry": expiry_ts,
             "lifetime": expiry_ts is None,
             "subscription_type": "free_group",
             "invite_link": link,
-        }})
+        }, "$addToSet": {"invite_links": link}})
     else:
         users_col.insert_one({
             "user_id": user_id,
@@ -3679,6 +3690,7 @@ def free_group_join_handler(call):
             "lifetime": expiry_ts is None,
             "subscription_type": "free_group",
             "invite_link": link,
+            "invite_links": [link],
             "reminded_24h": False,
             "reminded_1h": False,
             "reminded_7d": False,
@@ -4436,8 +4448,8 @@ def _sleep_retry_after(e):
 def remove_user_from_chat(chat_id, user_id):
     """Kick a user from a channel/group so they lose access immediately.
     Returns (removed: bool, detail: str). The user is unbanned right after the
-    kick so they are not kept on a permanent block list — they can rejoin the
-    group/channel again in the future."""
+    kick so they are not kept on a permanent block list — they can rejoin through
+    another valid invite link or plan in the future."""
     chat_id = int(chat_id)
     user_id = int(user_id)
 
@@ -4471,8 +4483,7 @@ def remove_user_from_chat(chat_id, user_id):
     for attempt in range(3):
         try:
             bot.ban_chat_member(chat_id, user_id)
-            # Kick is done. Immediately unban so the user is NOT kept on a permanent
-            # block list — they can rejoin the group/channel again in the future.
+            # Ordinary /remove kicks users without keeping them on the ban list.
             try:
                 bot.unban_chat_member(chat_id, user_id, only_if_banned=True)
             except Exception:
@@ -4495,6 +4506,17 @@ def remove_user_from_chat(chat_id, user_id):
     return False, "Telegram kept rate-limiting the request (429). Try again in a moment."
 
 
+def _contact_admin_markup(channel=None):
+    contact_url = contact_admin_url()
+    if not contact_url:
+        admin_id = (channel or {}).get("admin_id") or ADMIN_ID
+        contact_url = f"tg://user?id={int(admin_id)}" if admin_id else None
+    markup = InlineKeyboardMarkup()
+    if contact_url:
+        markup.add(InlineKeyboardButton("📞 Contact Admin", url=contact_url))
+    return markup
+
+
 @bot.callback_query_handler(func=lambda call: call.data.startswith("freeevict_"))
 def cb_free_access_evict(call):
     if not getattr(call, "from_user", None) or not is_admin_user_id(call.from_user.id):
@@ -4513,7 +4535,45 @@ def cb_free_access_evict(call):
         bot.answer_callback_query(call.id, "This group or channel is no longer managed by the bot.", show_alert=True)
         return
 
+    user_id_values = [user_id, str(user_id)]
+    sub = users_col.find_one({
+        "user_id": {"$in": user_id_values},
+        "channel_id": {"$in": chat_id_values},
+    })
+    if not sub or sub.get("subscription_type") not in ("free_group", "free_trial"):
+        bot.answer_callback_query(call.id, "No free-access record was found for this user.", show_alert=True)
+        return
+
+    invite_link = sub.get("invite_link")
+    trial_claim = None
+    if sub.get("subscription_type") == "free_trial":
+        trial_claim = free_trial_claims_col.find_one({
+            "user_id": {"$in": user_id_values},
+            "channel_id": {"$in": chat_id_values},
+        })
+        if trial_claim:
+            invite_link = trial_claim.get("invite_link") or invite_link
+
     removed, detail = remove_user_from_chat(chat_id, user_id)
+    if removed:
+        # Revoke the known link as a fallback when Telegram omitted it in the
+        # join update. The exact used link is already revoked at join time.
+        if invite_link:
+            try:
+                bot.revoke_chat_invite_link(chat_id, invite_link)
+            except Exception as e:
+                print(f"[free_evict] invite revoke failed chat={chat_id} user={user_id}: {e}", flush=True)
+        try:
+            markup = _contact_admin_markup(channel)
+            channel_name = escape(channel.get("name") or "this group or channel")
+            notice = (
+                "⚠️ <b>Access removed</b>\n\n"
+                f"You have been removed from <b>{channel_name}</b> for administrative reasons.\n\n"
+                "If you need help or believe this was a mistake, contact the admin."
+            )
+            bot.send_message(user_id, notice, parse_mode="HTML", reply_markup=markup, vanish_delay=None)
+        except Exception as e:
+            print(f"[free_evict] user notice failed user={user_id} chat={chat_id}: {e}", flush=True)
     try:
         bot.answer_callback_query(
             call.id,
