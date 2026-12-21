@@ -1839,7 +1839,10 @@ def _notify_admin_of_free_access_join(update, user):
             f"<b>Joined:</b> {event_label}"
         )
         markup = InlineKeyboardMarkup().add(
-            InlineKeyboardButton("🚫 Remove from chat", callback_data=f"freeevict_{chat_id}_{user_id}")
+            InlineKeyboardButton(
+                "🚫 Remove from chat",
+                callback_data=f"freeevict_{chat_id}_{user_id}_{event_timestamp}",
+            )
         )
         admin_ids = sorted(ADMIN_USER_IDS or ({ADMIN_ID} if ADMIN_ID else set()))
         for admin_id in admin_ids:
@@ -4523,8 +4526,12 @@ def cb_free_access_evict(call):
         bot.answer_callback_query(call.id, "Admin access required.", show_alert=True)
         return
     try:
-        chat_id_text, user_id_text = call.data[len("freeevict_"):].split("_", 1)
+        payload_parts = call.data[len("freeevict_"):].split("_")
+        if len(payload_parts) not in (2, 3):
+            raise ValueError("invalid callback payload")
+        chat_id_text, user_id_text = payload_parts[:2]
         chat_id, user_id = int(chat_id_text), int(user_id_text)
+        event_timestamp = int(payload_parts[2]) if len(payload_parts) == 3 else None
     except (TypeError, ValueError):
         bot.answer_callback_query(call.id, "This removal action is invalid.", show_alert=True)
         return
@@ -4533,6 +4540,23 @@ def cb_free_access_evict(call):
     channel = channels_col.find_one({"channel_id": {"$in": chat_id_values}})
     if not channel:
         bot.answer_callback_query(call.id, "This group or channel is no longer managed by the bot.", show_alert=True)
+        return
+
+    if event_timestamp is not None:
+        notice = free_join_admin_notices_col.find_one({
+            "_id": f"{chat_id}:{user_id}:{event_timestamp}",
+        })
+    else:
+        # Older persistent alerts used a callback without the join timestamp.
+        notice = free_join_admin_notices_col.find_one(
+            {"chat_id": chat_id, "user_id": user_id},
+            sort=[("joined_at", -1)],
+        )
+    if not notice:
+        bot.answer_callback_query(call.id, "This removal alert has expired. Open the latest join alert.", show_alert=True)
+        return
+    if notice.get("removed_at"):
+        bot.answer_callback_query(call.id, "This user was already removed.")
         return
 
     user_id_values = [user_id, str(user_id)]
@@ -4556,6 +4580,16 @@ def cb_free_access_evict(call):
 
     removed, detail = remove_user_from_chat(chat_id, user_id)
     if removed:
+        removal_result = free_join_admin_notices_col.update_one(
+            {"_id": notice["_id"], "removed_at": {"$exists": False}},
+            {"$set": {
+                "removed_at": datetime.now(),
+                "removed_by": int(call.from_user.id),
+            }},
+        )
+        if not removal_result.modified_count:
+            bot.answer_callback_query(call.id, "This user was already removed.")
+            return
         # Revoke the known link as a fallback when Telegram omitted it in the
         # join update. The exact used link is already revoked at join time.
         if invite_link:
