@@ -66,6 +66,8 @@ from main.ui import (
     set_individual_button_styles,
 )
 
+free_join_admin_notices_col = db["free_join_admin_notices"]
+
 def _normalize_button_style_overrides(overrides):
     normalized = dict(overrides or {})
     if "dismiss" not in normalized:
@@ -1234,6 +1236,9 @@ def handle_fj_chat_member_update(update):
         new_member = update.new_chat_member
         user_id = new_member.user.id
         status = getattr(new_member, 'status', None)
+        old_member = getattr(update, 'old_chat_member', None)
+        if _chat_member_is_present(new_member) and not _chat_member_is_present(old_member):
+            _notify_admin_of_free_access_join(update, new_member.user)
         
         # Preserve approved requests while users remain in the channel. Remove
         # their grant if they leave or are kicked so it cannot bypass the gate.
@@ -1722,6 +1727,120 @@ def track_chat_member(chat_id, user_id, username=None, first_name=None):
         )
     except Exception:
         pass
+
+
+def _chat_member_is_present(member):
+    status = getattr(member, "status", None)
+    if status in ("creator", "administrator", "member"):
+        return True
+    return status == "restricted" and bool(getattr(member, "is_member", False))
+
+
+def _joined_via_free_access(update, user):
+    """Return the channel and free-access record for a real free-access join."""
+    chat_id = int(update.chat.id)
+    user_id = int(user.id)
+    chat_id_values = [chat_id, str(chat_id)]
+    user_id_values = [user_id, str(user_id)]
+    channel = channels_col.find_one({"channel_id": {"$in": chat_id_values}})
+    if not channel:
+        return None
+    sub = users_col.find_one({"user_id": {"$in": user_id_values}, "channel_id": {"$in": chat_id_values}})
+    if not sub or sub.get("subscription_type") not in ("free_group", "free_trial"):
+        return None
+
+    incoming_invite = getattr(update, "invite_link", None)
+    incoming_invite = getattr(incoming_invite, "invite_link", incoming_invite)
+    expected_invite = sub.get("invite_link")
+    trial = None
+    if sub.get("subscription_type") == "free_trial":
+        claim = free_trial_claims_col.find_one({
+            "user_id": {"$in": user_id_values},
+            "channel_id": {"$in": chat_id_values},
+            "status": "active",
+        })
+        if claim:
+            expected_invite = claim.get("invite_link") or expected_invite
+            trial = free_trials_col.find_one({"trial_id": claim.get("trial_id")})
+
+    # ChatMemberUpdated normally includes the invite used. If both sides provide
+    # one, require an exact match so unrelated joins aren't reported as free access.
+    if expected_invite and incoming_invite and expected_invite != incoming_invite:
+        return None
+    return channel, sub, trial
+
+
+def _notify_admin_of_free_access_join(update, user):
+    """Send a persistent admin notice for a confirmed free group/trial join."""
+    try:
+        matched = _joined_via_free_access(update, user)
+        if not matched:
+            return
+        channel, sub, trial = matched
+        chat_id = int(update.chat.id)
+        user_id = int(user.id)
+        event_date = getattr(update, "date", None)
+        if hasattr(event_date, "timestamp"):
+            event_timestamp = int(event_date.timestamp())
+            event_label = event_date.strftime("%Y-%m-%d %H:%M:%S")
+        elif event_date:
+            event_timestamp = int(event_date)
+            event_label = datetime.fromtimestamp(event_timestamp).strftime("%Y-%m-%d %H:%M:%S")
+        else:
+            event_timestamp = int(time.time())
+            event_label = datetime.fromtimestamp(event_timestamp).strftime("%Y-%m-%d %H:%M:%S")
+
+        event_key = f"{chat_id}:{user_id}:{event_timestamp}"
+        try:
+            free_join_admin_notices_col.insert_one({
+                "_id": event_key,
+                "chat_id": chat_id,
+                "user_id": user_id,
+                "joined_at": event_timestamp,
+                "created_at": datetime.now(),
+            })
+        except DuplicateKeyError:
+            return
+
+        access_type = sub.get("subscription_type")
+        if access_type == "free_trial":
+            duration = (trial or {}).get("duration_minutes")
+            duration_label = _free_trial_display_name(duration) if duration is not None else "Free trial"
+            access_label = f"Free trial · {duration_label}"
+        else:
+            duration = channel.get("free_expiry_minutes")
+            duration_label = format_label(duration) if duration and duration != "lifetime" else "Lifetime"
+            access_label = f"Free group · {duration_label}"
+
+        display_name = " ".join(filter(None, [getattr(user, "first_name", None), getattr(user, "last_name", None)]))
+        display_name = display_name or "Telegram user"
+        username = getattr(user, "username", None)
+        username_text = f"@{escape(username)}" if username else "Not set"
+        user_link = f'<a href="tg://user?id={user_id}">{escape(display_name)}</a>'
+        chat_type = "Channel" if getattr(update.chat, "type", "") == "channel" else "Group"
+        body = (
+            "🆓 <b>Free access join</b>\n\n"
+            f"<b>{chat_type}:</b> {escape(channel.get('name') or getattr(update.chat, 'title', None) or str(chat_id))}\n"
+            f"<b>Access:</b> {escape(access_label)}\n"
+            f"<b>User:</b> {user_link}\n"
+            f"<b>Username:</b> {username_text}\n"
+            f"<b>User ID:</b> <code>{user_id}</code>\n"
+            f"<b>Joined:</b> {event_label}"
+        )
+        markup = InlineKeyboardMarkup().add(
+            InlineKeyboardButton("🚫 Remove from chat", callback_data=f"freeevict_{chat_id}_{user_id}")
+        )
+        admin_ids = sorted(ADMIN_USER_IDS or ({ADMIN_ID} if ADMIN_ID else set()))
+        for admin_id in admin_ids:
+            try:
+                bot.send_message(
+                    admin_id, body, parse_mode="HTML", reply_markup=markup,
+                    vanish_delay=None,
+                )
+            except Exception as e:
+                print(f"[free_join_notice] failed admin={admin_id} chat={chat_id} user={user_id}: {e}", flush=True)
+    except Exception as e:
+        print(f"[free_join_notice] failed to process chat={getattr(getattr(update, 'chat', None), 'id', '?')} user={getattr(user, 'id', '?')}: {e}", flush=True)
 
 def untrack_chat_member(chat_id, user_id):
     try:
@@ -3546,7 +3665,12 @@ def free_group_join_handler(call):
         return
     existing = users_col.find_one({"user_id": user_id, "channel_id": ch_id})
     if existing:
-        users_col.update_one({"_id": existing["_id"]}, {"$set": {"expiry": expiry_ts, "lifetime": expiry_ts is None, "subscription_type": "free_group"}})
+        users_col.update_one({"_id": existing["_id"]}, {"$set": {
+            "expiry": expiry_ts,
+            "lifetime": expiry_ts is None,
+            "subscription_type": "free_group",
+            "invite_link": link,
+        }})
     else:
         users_col.insert_one({
             "user_id": user_id,
@@ -3554,6 +3678,7 @@ def free_group_join_handler(call):
             "expiry": expiry_ts,
             "lifetime": expiry_ts is None,
             "subscription_type": "free_group",
+            "invite_link": link,
             "reminded_24h": False,
             "reminded_1h": False,
             "reminded_7d": False,
@@ -4368,6 +4493,35 @@ def remove_user_from_chat(chat_id, user_id):
         except Exception as e:
             return False, str(e)
     return False, "Telegram kept rate-limiting the request (429). Try again in a moment."
+
+
+@bot.callback_query_handler(func=lambda call: call.data.startswith("freeevict_"))
+def cb_free_access_evict(call):
+    if not getattr(call, "from_user", None) or not is_admin_user_id(call.from_user.id):
+        bot.answer_callback_query(call.id, "Admin access required.", show_alert=True)
+        return
+    try:
+        chat_id_text, user_id_text = call.data[len("freeevict_"):].split("_", 1)
+        chat_id, user_id = int(chat_id_text), int(user_id_text)
+    except (TypeError, ValueError):
+        bot.answer_callback_query(call.id, "This removal action is invalid.", show_alert=True)
+        return
+
+    chat_id_values = [chat_id, str(chat_id)]
+    channel = channels_col.find_one({"channel_id": {"$in": chat_id_values}})
+    if not channel:
+        bot.answer_callback_query(call.id, "This group or channel is no longer managed by the bot.", show_alert=True)
+        return
+
+    removed, detail = remove_user_from_chat(chat_id, user_id)
+    try:
+        bot.answer_callback_query(
+            call.id,
+            (f"Removed user {user_id} from {channel.get('name') or 'the chat'}." if removed else detail)[:190],
+            show_alert=not removed,
+        )
+    except Exception:
+        pass
 
 def _is_chat_admin_message(message):
     """True if sender may use /remove inside a group or channel."""
@@ -12093,9 +12247,14 @@ def on_chat_member_update(update):
         user = update.new_chat_member.user
         if not user or user.is_bot:
             return
+        old_member = getattr(update, "old_chat_member", None)
+        new_member = getattr(update, "new_chat_member", None)
+        joined = _chat_member_is_present(new_member) and not _chat_member_is_present(old_member)
         status = update.new_chat_member.status
         if status in ('member', 'restricted', 'administrator', 'creator'):
             track_chat_member(chat_id, user.id, getattr(user, 'username', None), getattr(user, 'first_name', None))
+            if joined:
+                _notify_admin_of_free_access_join(update, user)
         elif status in ('left', 'kicked'):
             untrack_chat_member(chat_id, user.id)
     except Exception:
