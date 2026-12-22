@@ -1238,6 +1238,7 @@ def handle_fj_chat_member_update(update):
         status = getattr(new_member, 'status', None)
         old_member = getattr(update, 'old_chat_member', None)
         if _chat_member_is_present(new_member) and not _chat_member_is_present(old_member):
+            _expire_used_backup_invite(update, new_member.user)
             _notify_admin_of_free_access_join(update, new_member.user)
         
         # Preserve approved requests while users remain in the channel. Remove
@@ -5613,6 +5614,13 @@ def _send_backup_available_notices(channel_id):
                 int(channel_id), member_limit=1,
                 expire_date=int(float(expiry)) if expiry is not None else None,
             )
+            users_col.update_many(
+                {**user_query, "backup_notice_claim.token": int(channel_id)},
+                {"$set": {
+                    "backup_invite_link": invite.invite_link,
+                    "backup_invite_expires_at": expiry,
+                }},
+            )
             markup = InlineKeyboardMarkup()
             markup.add(InlineKeyboardButton("Join Backup Group", url=invite.invite_link))
             sent_message = bot.send_message(
@@ -5634,7 +5642,11 @@ def _send_backup_available_notices(channel_id):
             try:
                 users_col.update_many(
                     {**user_query, "backup_notice_claim.token": int(channel_id)},
-                    {"$unset": {"backup_notice_claim": ""}},
+                    {"$unset": {
+                        "backup_notice_claim": "",
+                        "backup_invite_link": "",
+                        "backup_invite_expires_at": "",
+                    }},
                 )
             except Exception:
                 pass
@@ -5646,6 +5658,283 @@ def _send_backup_available_notices(channel_id):
             failed += 1
             print(f"[channel_health] couldn't send backup access to {user_id}: {e}", flush=True)
     return sent, failed
+
+
+def _active_subscription_for_user(channel_id, user_id):
+    channel_values = _channel_id_values(channel_id)
+    user_values = [int(user_id), str(user_id)]
+    active = []
+    for sub in users_col.find({
+        "channel_id": {"$in": channel_values},
+        "user_id": {"$in": user_values},
+    }):
+        expiry = sub.get("expiry")
+        if isinstance(expiry, datetime):
+            expiry = expiry.timestamp()
+        try:
+            is_active_now = sub.get("lifetime") is True or (expiry is not None and float(expiry) > datetime.now().timestamp())
+        except (TypeError, ValueError, OverflowError):
+            is_active_now = False
+        if is_active_now:
+            active.append(sub)
+    if not active:
+        return None
+    return max(
+        active,
+        key=lambda sub: float("inf") if sub.get("lifetime") else float(
+            sub.get("expiry").timestamp() if isinstance(sub.get("expiry"), datetime) else sub.get("expiry") or 0
+        ),
+    )
+
+
+def _get_or_create_backup_invite(channel_id, user_id, sub):
+    existing_link = sub.get("backup_invite_link")
+    expires_at = sub.get("backup_invite_expires_at")
+    if isinstance(expires_at, datetime):
+        expires_at = expires_at.timestamp()
+    if existing_link and (expires_at is None or float(expires_at) > datetime.now().timestamp()):
+        return existing_link
+
+    expiry = None if sub.get("lifetime") else sub.get("expiry")
+    if isinstance(expiry, datetime):
+        expiry = expiry.timestamp()
+    invite = bot.create_chat_invite_link(
+        int(channel_id), member_limit=1,
+        expire_date=int(float(expiry)) if expiry is not None else None,
+    )
+    users_col.update_one(
+        {"_id": sub["_id"]},
+        {"$set": {
+            "backup_invite_link": invite.invite_link,
+            "backup_invite_expires_at": expiry,
+        }},
+    )
+    return invite.invite_link
+
+
+def _send_backup_deep_link_result(chat_id, user_id, channel):
+    channel_id = int(channel["channel_id"])
+    sub = _active_subscription_for_user(channel_id, user_id)
+    if not sub:
+        send_plan_selection(chat_id, channel, user_id)
+        return
+
+    try:
+        member = bot.get_chat_member(channel_id, int(user_id))
+        if _chat_member_is_present(member):
+            bot.send_message(
+                chat_id,
+                f"You already have an active subscription to <b>{escape(channel.get('name') or 'this group')}</b> and have joined the backup.",
+                parse_mode="HTML", vanish_delay=None,
+            )
+            return
+    except Exception:
+        pass
+
+    try:
+        invite_link = _get_or_create_backup_invite(channel_id, user_id, sub)
+    except Exception as e:
+        print(f"[channel_health] couldn't create backup link for user {user_id}: {e}", flush=True)
+        bot.send_message(
+            chat_id,
+            f"You already have an active subscription to <b>{escape(channel.get('name') or 'this group')}</b>. I couldn't create the backup link just now. Please try again shortly or contact the admin.",
+            parse_mode="HTML", vanish_delay=None,
+        )
+        return
+
+    markup = InlineKeyboardMarkup().add(
+        InlineKeyboardButton("🔗 Join Backup Group", url=invite_link)
+    )
+    bot.send_message(
+        chat_id,
+        f"You already have an active subscription to <b>{escape(channel.get('name') or 'this group')}</b>.\n\nPlease join with your personal backup link below.",
+        parse_mode="HTML", reply_markup=markup, vanish_delay=None,
+    )
+
+
+def _build_public_backup_announcement(channel):
+    name = _minimal_message_text(channel.get("name") or "this group/channel")
+    return f"✅ Backup added\n\nA backup for {name} is ready. Check it out below."
+
+
+def _queue_public_backup_announcement(channel_id):
+    Thread(
+        target=_public_backup_announcement_worker,
+        args=(int(channel_id),),
+        daemon=True,
+    ).start()
+
+
+def _public_backup_announcement_worker(channel_id):
+    channel = channels_col.find_one({"channel_id": int(channel_id)})
+    if not channel:
+        return
+    announcement_token = channel.get("backup_public_announcement_token")
+    if not announcement_token:
+        announcement_token = f"{int(channel_id)}:{channel.get('backup_replaced_at') or 'legacy'}"
+    now = datetime.now()
+    current_status = channel.get("backup_public_announcement_status")
+    if current_status == "sent":
+        return
+    if current_status == "sending":
+        started_at = channel.get("backup_public_announcement_started_at")
+        if started_at and started_at > now - timedelta(minutes=15):
+            return
+
+    claim_token = secrets.token_hex(8)
+    claim = channels_col.update_one(
+        {"_id": channel["_id"],
+         "$or": [
+             {"backup_public_announcement_status": {"$ne": "sending"}},
+             {"backup_public_announcement_started_at": {"$lt": now - timedelta(minutes=15)}},
+         ]},
+        {"$set": {
+            "backup_public_announcement_status": "sending",
+            "backup_public_announcement_claim": claim_token,
+            "backup_public_announcement_started_at": now,
+        }},
+    )
+    if not claim.modified_count:
+        return
+
+    try:
+        bot_identity = bot.get_me()
+        bot_username = getattr(bot_identity, "username", None)
+        if not bot_username:
+            raise RuntimeError("The bot username is unavailable for the backup announcement button.")
+        start_url = f"https://t.me/{bot_username}?start=backup_{int(channel_id)}"
+        markup = InlineKeyboardMarkup().add(
+            InlineKeyboardButton("Check Backup", url=start_url, style="success")
+        )
+        text = _build_public_backup_announcement(channel)
+        sent = failed = group_sent = group_failed = 0
+
+        try:
+            user_ids = seen_users_col.distinct("user_id")
+        except Exception as e:
+            print(f"[backup_announcement] couldn't load users for {channel_id}: {e}", flush=True)
+            user_ids = []
+            failed += 1
+        for raw_user_id in user_ids:
+            try:
+                user_id = int(raw_user_id)
+            except (TypeError, ValueError):
+                continue
+            if user_id <= 0:
+                continue
+            user_record = seen_users_col.find_one({"user_id": user_id}) or {}
+            if user_record.get("backup_public_notice_for") == announcement_token:
+                continue
+            try:
+                bot.send_message(user_id, text, reply_markup=markup, vanish_delay=None)
+                seen_users_col.update_one(
+                    {"user_id": user_id},
+                    {"$set": {"backup_public_notice_for": announcement_token}},
+                )
+                sent += 1
+            except telebot.apihelper.ApiTelegramException as e:
+                if e.error_code == 429:
+                    _sleep_retry_after(e)
+                    try:
+                        bot.send_message(user_id, text, reply_markup=markup, vanish_delay=None)
+                        seen_users_col.update_one(
+                            {"user_id": user_id},
+                            {"$set": {"backup_public_notice_for": announcement_token}},
+                        )
+                        sent += 1
+                    except Exception as retry_error:
+                        failed += 1
+                        print(f"[backup_announcement] user {user_id} failed after retry: {retry_error}", flush=True)
+                else:
+                    failed += 1
+                    print(f"[backup_announcement] user {user_id} failed: {e}", flush=True)
+            except Exception as e:
+                failed += 1
+                print(f"[backup_announcement] user {user_id} failed: {e}", flush=True)
+            time.sleep(0.05)
+
+        group_targets = _tracked_group_announcement_targets(bot_identity.id)
+        group_markup = InlineKeyboardMarkup().add(
+            InlineKeyboardButton("Check Backup", url=start_url, style="success")
+        )
+        for group_id in sorted(group_targets):
+            group_record = tracked_chats_col.find_one({"chat_id": int(group_id)}) or {}
+            if group_record.get("backup_public_notice_for") == announcement_token:
+                continue
+            try:
+                bot.send_message(group_id, text, reply_markup=group_markup, vanish_delay=None)
+                tracked_chats_col.update_one(
+                    {"chat_id": int(group_id)},
+                    {"$set": {"backup_public_notice_for": announcement_token}},
+                )
+                group_sent += 1
+            except telebot.apihelper.ApiTelegramException as e:
+                if e.error_code == 429:
+                    _sleep_retry_after(e)
+                    try:
+                        bot.send_message(group_id, text, reply_markup=group_markup, vanish_delay=None)
+                        tracked_chats_col.update_one(
+                            {"chat_id": int(group_id)},
+                            {"$set": {"backup_public_notice_for": announcement_token}},
+                        )
+                        group_sent += 1
+                    except Exception as retry_error:
+                        group_failed += 1
+                        print(f"[backup_announcement] group {group_id} failed after retry: {retry_error}", flush=True)
+                else:
+                    group_failed += 1
+                    print(f"[backup_announcement] group {group_id} failed: {e}", flush=True)
+            except Exception as e:
+                group_failed += 1
+                print(f"[backup_announcement] group {group_id} failed: {e}", flush=True)
+            time.sleep(0.05)
+
+        failed += group_failed
+        final_status = "sent" if not failed else "sent_with_failures"
+        channels_col.update_one(
+            {"_id": channel["_id"], "backup_public_announcement_claim": claim_token},
+            {"$set": {
+                "backup_public_announcement_status": final_status,
+                "backup_public_announcement_for": announcement_token,
+                "backup_public_announcement_sent_count": sent + group_sent,
+                "backup_public_announcement_failed_count": failed,
+                "backup_public_announcement_group_sent_count": group_sent,
+                "backup_public_announcement_sent_at": datetime.now(),
+            }, "$unset": {"backup_public_announcement_claim": ""}},
+        )
+    except Exception as e:
+        channels_col.update_one(
+            {"_id": channel["_id"], "backup_public_announcement_claim": claim_token},
+            {"$set": {"backup_public_announcement_status": "failed"},
+             "$unset": {"backup_public_announcement_claim": ""}},
+        )
+        print(f"[backup_announcement] worker failed for {channel_id}: {e}", flush=True)
+
+
+def _expire_used_backup_invite(update, user):
+    invite = getattr(update, "invite_link", None)
+    invite = getattr(invite, "invite_link", invite)
+    if not invite:
+        return
+    try:
+        sub = users_col.find_one({
+            "user_id": {"$in": [int(user.id), str(user.id)]},
+            "channel_id": {"$in": _channel_id_values(update.chat.id)},
+            "backup_invite_link": invite,
+        })
+        if not sub:
+            return
+        try:
+            bot.revoke_chat_invite_link(int(update.chat.id), invite)
+        except Exception as e:
+            print(f"[backup_announcement] used link revoke failed chat={update.chat.id}: {e}", flush=True)
+        users_col.update_one(
+            {"_id": sub["_id"]},
+            {"$set": {"backup_joined_at": datetime.now()},
+             "$unset": {"backup_invite_link": "", "backup_invite_expires_at": ""}},
+        )
+    except Exception as e:
+        print(f"[backup_announcement] couldn't expire used backup link: {e}", flush=True)
 
 
 def _replace_previous_outage_notices(channel, replacement_id=None):
@@ -7438,6 +7727,19 @@ def start_handler(message):
     record_seen_user(message.from_user)
     text = message.text.split()
 
+    if len(text) > 1 and text[1].startswith("backup_"):
+        try:
+            backup_channel_id = int(text[1].split("_", 1)[1])
+            backup_channel = channels_col.find_one({"channel_id": backup_channel_id})
+            if backup_channel and backup_channel.get("backup_replaced_from") is not None:
+                _send_backup_deep_link_result(message.chat.id, user_id, backup_channel)
+            else:
+                bot.send_message(message.chat.id, "That backup group is no longer available. Please browse the groups again.")
+            return
+        except (TypeError, ValueError, IndexError):
+            bot.send_message(message.chat.id, "That backup link is invalid. Please browse the groups again.")
+            return
+
     # User entry via Deep Link (e.g. shared invite link for a specific channel)
     if len(text) > 1:
         try:
@@ -8891,6 +9193,8 @@ def _save_managed_channel_replacement(message, old_id, expected_admin_id):
         "backup_chat_title": getattr(backup_chat, "title", None),
         "backup_replaced_from": int(old_id),
         "backup_replaced_at": now,
+        "backup_public_announcement_token": secrets.token_hex(8),
+        "backup_public_announcement_status": "pending",
         "availability_status": "available",
         "availability_checked_at": now,
     }
@@ -8923,6 +9227,7 @@ def _save_managed_channel_replacement(message, old_id, expected_admin_id):
         print(f"[channel_health] couldn't migrate free-trial records from {old_id}: {e}", flush=True)
 
     sent, failed = _send_backup_available_notices(new_id)
+    _queue_public_backup_announcement(new_id)
     send_admin_reply(
         f"✅ Backup chat verified and applied.\n"
         f"Old ID: <code>{old_id}</code>\nNew ID: <code>{new_id}</code>\n"
@@ -8951,6 +9256,7 @@ def cb_retry_backup_notices(call):
         return
     bot.answer_callback_query(call.id, "Retrying pending notices.")
     sent, failed = _send_backup_available_notices(new_id)
+    _queue_public_backup_announcement(new_id)
     send_admin_reply(f"Backup notices sent: {sent}. Still pending: {failed}.", admin_user_id=call.from_user.id)
 
 
@@ -12348,6 +12654,7 @@ def on_chat_member_update(update):
         if status in ('member', 'restricted', 'administrator', 'creator'):
             track_chat_member(chat_id, user.id, getattr(user, 'username', None), getattr(user, 'first_name', None))
             if joined:
+                _expire_used_backup_invite(update, user)
                 _notify_admin_of_free_access_join(update, user)
         elif status in ('left', 'kicked'):
             untrack_chat_member(chat_id, user.id)
