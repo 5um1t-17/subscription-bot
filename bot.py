@@ -2270,7 +2270,9 @@ def _telegram_markdown_to_rich_html(text):
     body = re.sub(r"\\([*_`\[\]\\])", r"\1", body)
     body = "".join(f"<p>{paragraph.replace(chr(10), '<br>')}</p>"
                    for paragraph in body.split("\n\n") if paragraph)
-    for token, html in protected:
+    # Later placeholders can contain earlier placeholders (for example, an
+    # escaped underscore inside a Markdown link). Resolve the outer token first.
+    for token, html in reversed(protected):
         body = body.replace(token, html)
     return body
 
@@ -5075,6 +5077,7 @@ _HTML_TEXT_TOKEN_RE = re.compile(
 )
 _PLAIN_TEXT_TOKEN_RE = re.compile(
     r"https?://\S+|tg://\S+|```[\s\S]*?```|`[^`\n]*`|"
+    r"(?<![\w@])@(?:[A-Za-z0-9]|\\_){5,32}(?![A-Za-z0-9_])|"
     r"(?<!\w)/[A-Za-z][A-Za-z0-9_]*(?:@[A-Za-z0-9_]+)?|-100\d{8,}|⁽[^⁾]*⁾(?:˖✧)?",
     re.IGNORECASE,
 )
@@ -5091,6 +5094,56 @@ def _strip_rich_button_tags_from_plain_text(text):
     if not isinstance(text, str) or "tg-button" not in text.lower():
         return text
     return _RICH_BUTTON_TAG_RE.sub("", text)
+
+
+_USERNAME_MENTION_RE = re.compile(
+    r"(?<![\w@])@((?:[A-Za-z0-9]|\\_){5,32})(?![A-Za-z0-9_])"
+)
+_USERNAME_LINK_PROTECTED_HTML_RE = re.compile(
+    r"<a\b[^>]*>[\s\S]*?</a\s*>|<code\b[^>]*>[\s\S]*?</code\s*>|"
+    r"<pre\b[^>]*>[\s\S]*?</pre\s*>|<tg-button\b[^>]*>[\s\S]*?</tg-button\s*>|"
+    r"https?://[^\s<]+|tg://[^\s<]+",
+    re.IGNORECASE,
+)
+_USERNAME_LINK_PROTECTED_MARKDOWN_RE = re.compile(
+    r"```[\s\S]*?```|`[^`\n]*`|\[[^\]\n]*\]\([^\)\n]*\)|"
+    r"https?://[^\s)]+|tg://[^\s)]+",
+    re.IGNORECASE,
+)
+
+
+def _linkify_usernames(text, parse_mode):
+    """Make displayed @usernames clickable while leaving code and existing links alone."""
+    if not isinstance(text, str) or not text:
+        return text
+    mode = str(getattr(parse_mode, "value", parse_mode) or "").lower()
+    if mode not in ("html", "markdown", "markdownv2"):
+        return text
+
+    protected_re = (
+        _USERNAME_LINK_PROTECTED_HTML_RE if mode == "html"
+        else _USERNAME_LINK_PROTECTED_MARKDOWN_RE
+    )
+
+    def make_link(match):
+        username = match.group(1).replace(r"\_", "_")
+        target = f"https://t.me/{username}"
+        if mode == "html":
+            return f'<a href="{target}">@{username}</a>'
+        label = f"@{username}"
+        if mode in ("markdown", "markdownv2"):
+            label = label.replace("_", r"\_")
+        return f"[{label}]({target})"
+
+    pieces = []
+    position = 0
+    for protected in protected_re.finditer(text):
+        segment = text[position:protected.start()]
+        pieces.append(_USERNAME_MENTION_RE.sub(make_link, segment))
+        pieces.append(protected.group(0))
+        position = protected.end()
+    pieces.append(_USERNAME_MENTION_RE.sub(make_link, text[position:]))
+    return "".join(pieces)
 
 
 def _sanitize_plain_telegram_payload(value, field_name=None):
@@ -5164,6 +5217,7 @@ def _style_message_text(text, parse_mode=None, preserve_rich_button_tags=False):
     if not preserve_rich_button_tags:
         text = _strip_rich_button_tags_from_plain_text(text)
     mode = getattr(parse_mode, "value", parse_mode)
+    text = _linkify_usernames(text, mode)
     token_re = _HTML_TEXT_TOKEN_RE if str(mode or "").lower() == "html" else _PLAIN_TEXT_TOKEN_RE
     pieces = []
     position = 0
@@ -5208,6 +5262,23 @@ def _wrap_message_text_method(method, text_name, positional_index, parse_mode_na
         parse_mode = kwargs.get(parse_mode_name)
         if parse_mode is None and parse_mode_position is not None and len(args) > parse_mode_position:
             parse_mode = args[parse_mode_position]
+        text = kwargs.get(text_name)
+        if text is None and len(args) > positional_index:
+            text = args[positional_index]
+        if parse_mode is None and isinstance(text, str) and _USERNAME_MENTION_RE.search(text):
+            # Plain @mentions lose their link when the bot applies decorative
+            # Unicode lettering. Move this message to escaped HTML so the
+            # username can be an explicit Telegram link.
+            text = escape(text)
+            parse_mode = "HTML"
+            if text_name in kwargs:
+                kwargs[text_name] = text
+            elif len(args) > positional_index:
+                args[positional_index] = text
+            if parse_mode_position is not None and len(args) > parse_mode_position:
+                args[parse_mode_position] = parse_mode
+            else:
+                kwargs[parse_mode_name] = parse_mode
         if text_name in kwargs:
             kwargs[text_name] = _style_message_text(kwargs[text_name], parse_mode)
         elif len(args) > positional_index:
