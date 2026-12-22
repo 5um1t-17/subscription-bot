@@ -2244,6 +2244,11 @@ def _build_rich_input(text, markup, parse_mode="HTML", media=None, media_kind=No
     content_type, body = _rich_body(text, parse_mode)
     if content_type is None:
         return None
+    # Rich Message button tags are HTML syntax. Appending them to a Markdown
+    # payload makes Telegram display the tags literally, especially in payment
+    # photo captions. Let Telegram's normal inline keyboard handle Markdown.
+    if content_type == "markdown" and buttons_html:
+        return None
     if media is not None:
         media_id = "bot_media"
         media_spoiler = bool(getattr(media, "has_spoiler", False))
