@@ -33,7 +33,7 @@ except ImportError:
     InputRichMessageMedia = None
     ReplyParameters = None
     LinkPreviewOptions = None
-from telebot.handler_backends import BaseMiddleware, CancelUpdate
+from telebot.handler_backends import BaseMiddleware, CancelUpdate, ContinueHandling
 from pymongo import ReturnDocument
 from pymongo.errors import DuplicateKeyError
 from bson import ObjectId
@@ -47,7 +47,7 @@ from main.database import (
     counters_col, db, expired_subs_col, fj_block_messages_col, fj_pending_requests_col,
     free_trial_claims_col, free_trial_claims_history_col, free_trials_col,
     group_chat_settings_col,
-    offer_bundles_col, payments_col, pending_checkouts_col,
+    offer_bundles_col, payment_reply_routes_col, payments_col, pending_checkouts_col,
     pending_offer_bundle_checkouts_col, pending_reactions_col,
     scheduled_broadcasts_col, seen_users_col, settings_col, tracked_chats_col,
     users_col, waitlist_col,
@@ -6574,6 +6574,71 @@ def cb_message_test_demo_noop(call):
     bot.answer_callback_query(call.id, "Demo preview only. This button is disabled.")
 
 
+def _record_payment_reply_route(admin_message, user_chat_id, user_id, checkout_id, payment_type,
+                                user_receipt_message_id=None):
+    """Persist the user destination for replies to an admin's receipt message."""
+    message_id = getattr(admin_message, "message_id", None)
+    chat = getattr(admin_message, "chat", None)
+    admin_chat_id = getattr(chat, "id", None)
+    if not message_id or not admin_chat_id or not user_chat_id:
+        return
+    try:
+        payment_reply_routes_col.update_one(
+            {"admin_chat_id": int(admin_chat_id), "admin_message_id": int(message_id)},
+            {"$set": {
+                "admin_chat_id": int(admin_chat_id),
+                "admin_message_id": int(message_id),
+                "user_chat_id": int(user_chat_id),
+                "user_id": int(user_id),
+                "checkout_id": str(checkout_id),
+                "payment_type": str(payment_type),
+                "user_receipt_message_id": int(user_receipt_message_id) if user_receipt_message_id else None,
+                "created_at": datetime.now(),
+            }},
+            upsert=True,
+        )
+    except Exception as exc:
+        print(f"[payment-reply] couldn't save receipt reply route: {exc}", flush=True)
+
+
+@bot.message_handler(
+    content_types=["text", "photo", "video", "document", "audio", "voice", "animation",
+                   "sticker", "video_note", "contact", "location", "venue", "poll"],
+    func=lambda message: (
+        bool(getattr(message, "from_user", None))
+        and is_admin_user_id(message.from_user.id)
+        and getattr(message, "reply_to_message", None) is not None
+    ),
+)
+def forward_admin_payment_receipt_reply(message):
+    """Copy an admin's reply on a payment receipt to the customer."""
+    replied = message.reply_to_message
+    try:
+        route = payment_reply_routes_col.find_one({
+            "admin_chat_id": int(message.chat.id),
+            "admin_message_id": int(replied.message_id),
+        })
+    except Exception as exc:
+        print(f"[payment-reply] couldn't find receipt reply route: {exc}", flush=True)
+        return ContinueHandling()
+    if not route:
+        return ContinueHandling()
+    try:
+        bot.copy_message(
+            chat_id=int(route["user_chat_id"]),
+            from_chat_id=message.chat.id,
+            message_id=message.message_id,
+            reply_to_message_id=route.get("user_receipt_message_id"),
+            allow_sending_without_reply=True,
+        )
+    except Exception as exc:
+        print(f"[payment-reply] couldn't forward admin reply to user {route.get('user_id')}: {exc}", flush=True)
+        try:
+            bot.send_message(message.chat.id, "Couldn't deliver that reply to the user. Please try again.")
+        except Exception:
+            pass
+
+
 @bot.message_handler(
     func=lambda message: (
         message.from_user
@@ -7933,7 +7998,10 @@ def show_users_list(chat_id, user_id=None, message=None, message_id=None, page=0
             last_name = escape_markdown(raw_lname) if raw_lname else "N/A"
 
             raw_username = seen.get('username') or sub.get('username')
-            username = f"@{escape_markdown(raw_username)}" if raw_username else "N/A"
+            username = (
+                f"[@{escape_markdown(raw_username)}](tg://user?id={uid})"
+                if raw_username and uid else "N/A"
+            )
 
             ch_id = sub.get('channel_id')
             ch_doc = channel_map.get(ch_id)
@@ -10530,6 +10598,7 @@ def receive_bundle_screenshot(message, token):
         return
     pending_offer_bundle_checkouts_col.update_one({'_id': ObjectId(token)}, {'$set': {
         'screenshot_file_id': message.photo[-1].file_id, 'user_chat_id': message.chat.id,
+        'user_receipt_message_id': message.message_id,
         'user_name': message.from_user.first_name, 'user_username': message.from_user.username,
     }})
     caption = ("🔔 *Offer Payment Verification Required!*\n\n"
@@ -10545,6 +10614,9 @@ def receive_bundle_screenshot(message, token):
         admin_msg = bot.send_photo(ADMIN_ID, doc['screenshot_file_id'], caption=caption, reply_markup=markup, parse_mode='Markdown', vanish_delay=None)
     except Exception:
         admin_msg = bot.send_message(ADMIN_ID, caption, reply_markup=markup, parse_mode='Markdown', vanish_delay=None)
+    _record_payment_reply_route(
+        admin_msg, message.chat.id, message.from_user.id, token, "offer", message.message_id,
+    )
     conf = bot.send_message(message.chat.id, _build_receipt_pending_message(is_offer=True), vanish_delay=None)
     pending_review_messages[token] = {'user_chat_id': message.chat.id, 'user_msg_id': conf.message_id,
                                       'admin_chat_id': ADMIN_ID, 'admin_msg_id': getattr(admin_msg, 'message_id', None)}
@@ -10720,6 +10792,7 @@ def receive_cart_screenshot(message, token):
             {"$set": {
                 "screenshot_file_id": file_id,
                 "user_chat_id": message.chat.id,
+                "user_receipt_message_id": message.message_id,
                 "user_name": user.first_name,
                 "user_username": user.username,
             }}
@@ -10756,6 +10829,9 @@ def receive_cart_screenshot(message, token):
             admin_msg = bot.send_message(ADMIN_ID, text_caption, reply_markup=markup, parse_mode="Markdown", vanish_delay=None)
         except Exception:
             admin_msg = None
+    _record_payment_reply_route(
+        admin_msg, message.chat.id, user.id, token, "cart", message.message_id,
+    )
 
     contact_url = contact_admin_url()
     u_markup = InlineKeyboardMarkup()
@@ -11429,6 +11505,10 @@ def pending_checkouts_handler(message, message_id=None):
                 msg = bot.send_photo(ADMIN_ID, screenshot_file_id, caption=caption, reply_markup=markup, parse_mode="Markdown", vanish_delay=None)
             else:
                 msg = bot.send_message(ADMIN_ID, caption, reply_markup=markup, parse_mode="Markdown", vanish_delay=None)
+            _record_payment_reply_route(
+                msg, user_chat_id, user_id, token, "cart",
+                doc.get("user_receipt_message_id"),
+            )
             pending_review_messages[token] = {
                 'user_chat_id': user_chat_id,
                 'user_msg_id': None,
@@ -13321,6 +13401,12 @@ def setup_indexes():
         pass
     try:
         pending_offer_bundle_checkouts_col.create_index([("user_id", 1)])
+    except Exception:
+        pass
+    try:
+        payment_reply_routes_col.create_index(
+            [("admin_chat_id", 1), ("admin_message_id", 1)], unique=True,
+        )
     except Exception:
         pass
     try:
