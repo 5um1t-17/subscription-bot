@@ -2224,7 +2224,7 @@ def _rich_body(text, parse_mode):
     if mode and str(mode).lower() == "html":
         body = str(text or "")
     elif mode and str(mode).lower() == "markdown":
-        return "markdown", str(text or "")
+        return "html", _telegram_markdown_to_rich_html(text)
     elif mode is None:
         body = escape(str(text or ""))
     else:
@@ -2232,6 +2232,47 @@ def _rich_body(text, parse_mode):
         return None, None
     paragraphs = [p for p in body.split("\n\n") if p]
     return "html", "".join(f"<p>{p.replace(chr(10), '<br>')}</p>" for p in paragraphs)
+
+
+def _telegram_markdown_to_rich_html(text):
+    """Convert the bot's legacy Telegram Markdown copy to safe Rich Message HTML."""
+    source = str(text or "")
+    protected = []
+
+    def hold(html):
+        token = f"RICHMARKDOWN{len(protected)}TOKEN"
+        protected.append((token, html))
+        return token
+
+    # Keep escaped Markdown punctuation literal and protect code/link content
+    # before escaping the surrounding text and converting emphasis markers.
+    source = re.sub(
+        r"\\([_*`\[\]\\])",
+        lambda match: hold(escape(match.group(1))),
+        source,
+    )
+    source = re.sub(
+        r"`([^`\n]+)`",
+        lambda match: hold(f"<code>{escape(match.group(1))}</code>"),
+        source,
+    )
+    source = re.sub(
+        r"\[([^\]\n]+)\]\(((?:https?|tg)://[^\s)]+)\)",
+        lambda match: hold(
+            f'<a href="{escape(match.group(2), quote=True)}">{escape(match.group(1))}</a>'
+        ),
+        source,
+    )
+
+    body = escape(source)
+    body = re.sub(r"(?<!\\)\*(\S(?:[^\n]*?\S)?)\*(?!\*)", r"<b>\1</b>", body)
+    body = re.sub(r"(?<!\\)_(\S(?:[^\n]*?\S)?)_(?!_)", r"<i>\1</i>", body)
+    body = re.sub(r"\\([*_`\[\]\\])", r"\1", body)
+    body = "".join(f"<p>{paragraph.replace(chr(10), '<br>')}</p>"
+                   for paragraph in body.split("\n\n") if paragraph)
+    for token, html in protected:
+        body = body.replace(token, html)
+    return body
 
 
 def _build_rich_input(text, markup, parse_mode="HTML", media=None, media_kind=None):
@@ -2243,11 +2284,6 @@ def _build_rich_input(text, markup, parse_mode="HTML", media=None, media_kind=No
     text = _strip_rich_button_tags_from_plain_text(text)
     content_type, body = _rich_body(text, parse_mode)
     if content_type is None:
-        return None
-    # Rich Message button tags are HTML syntax. Appending them to a Markdown
-    # payload makes Telegram display the tags literally, especially in payment
-    # photo captions. Let Telegram's normal inline keyboard handle Markdown.
-    if content_type == "markdown" and buttons_html:
         return None
     if media is not None:
         media_id = "bot_media"
@@ -2261,17 +2297,12 @@ def _build_rich_input(text, markup, parse_mode="HTML", media=None, media_kind=No
             media_tag = f'<tg-document src="tg://document?id={media_id}"></tg-document>'
         else:
             return None
-        if content_type == "markdown":
-            body = media_tag + ("\n\n" + body if body else "") + buttons_html
-        else:
-            if body:
-                media_tag = f"<figure>{media_tag}<figcaption>{body}</figcaption></figure>"
-            body = media_tag + buttons_html
+        if body:
+            media_tag = f"<figure>{media_tag}<figcaption>{body}</figcaption></figure>"
+        body = media_tag + buttons_html
         media = [InputRichMessageMedia(id=media_id, media=media)]
     else:
         body += buttons_html
-    if content_type == "markdown":
-        return InputRichMessage(markdown=body, media=media)
     return InputRichMessage(html=body, media=media)
 
 
