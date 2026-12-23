@@ -2277,7 +2277,8 @@ def _telegram_markdown_to_rich_html(text):
     return body
 
 
-def _build_rich_input(text, markup, parse_mode="HTML", media=None, media_kind=None):
+def _build_rich_input(text, markup, parse_mode="HTML", media=None, media_kind=None,
+                      media_buttons_after_media=None):
     buttons_html = _rich_buttons_html(markup)
     if buttons_html is None:
         return None
@@ -2286,6 +2287,12 @@ def _build_rich_input(text, markup, parse_mode="HTML", media=None, media_kind=No
     text = _strip_rich_button_tags_from_plain_text(text)
     content_type, body = _rich_body(text, parse_mode)
     if content_type is None:
+        return None
+    media_buttons_html = (
+        _rich_buttons_html(media_buttons_after_media)
+        if media_buttons_after_media is not None else ""
+    )
+    if media_buttons_html is None:
         return None
     if media is not None:
         media_id = "bot_media"
@@ -2299,9 +2306,17 @@ def _build_rich_input(text, markup, parse_mode="HTML", media=None, media_kind=No
             media_tag = f'<tg-document src="tg://document?id={media_id}"></tg-document>'
         else:
             return None
-        if body:
+        if media_buttons_html:
+            caption_body = body
+            body = f"<figure>{media_tag}</figure>{media_buttons_html}"
+            if caption_body:
+                body += f"<p>{caption_body}</p>"
+            body += buttons_html
+        elif body:
             media_tag = f"<figure>{media_tag}<figcaption>{body}</figcaption></figure>"
-        body = media_tag + buttons_html
+            body = media_tag + buttons_html
+        else:
+            body = media_tag + buttons_html
         media = [InputRichMessageMedia(id=media_id, media=media)]
     else:
         body += buttons_html
@@ -2309,7 +2324,7 @@ def _build_rich_input(text, markup, parse_mode="HTML", media=None, media_kind=No
 
 
 def _edit_rich_media_message(chat_id, message_id, text, markup, media_kind, file_id,
-                             parse_mode="HTML"):
+                             parse_mode="HTML", media_buttons_after_media=None):
     """Refresh a rich media menu while keeping its embedded colored buttons."""
     if InputRichMessage is None or InputRichMessageMedia is None:
         return False
@@ -2321,7 +2336,10 @@ def _edit_rich_media_message(chat_id, message_id, text, markup, media_kind, file
         media_input = InputMediaDocument(media=file_id)
     else:
         return False
-    rich = _build_rich_input(text, markup, parse_mode, media=media_input, media_kind=media_kind)
+    rich = _build_rich_input(
+        text, markup, parse_mode, media=media_input, media_kind=media_kind,
+        media_buttons_after_media=media_buttons_after_media,
+    )
     if rich is None:
         return False
     try:
@@ -3043,11 +3061,43 @@ def _send_channel_preview(chat_id, ch_data, text, reply_markup, user_id=None, de
             # Documents cannot be shown in a photo/video collage. Keep the
             # existing carousel as a fallback for unsupported media or clients.
             index = 0
-            reply_markup.row(
+            navigation_markup = InlineKeyboardMarkup().row(
                 InlineKeyboardButton("◀️ Previous", callback_data=f"chprevprev_{ch_data['channel_id']}_{index}"),
                 InlineKeyboardButton("Next ▶️", callback_data=f"chprevnext_{ch_data['channel_id']}_{index}"),
             )
-            caption = f"🎬 Preview {index + 1}/{len(media_items)}\n\n{text}"
+            item = media_items[0]
+            media_kind = item.get("type", "photo")
+            media_input = _preview_input_media(media_kind, item["file_id"])
+            rich_carousel = _build_rich_input(
+                text, reply_markup, parse_mode="HTML", media=media_input,
+                media_kind=media_kind, media_buttons_after_media=navigation_markup,
+            )
+            if rich_carousel is not None:
+                try:
+                    msg = bot.send_rich_message(chat_id, rich_carousel)
+                    schedule_delete(chat_id, msg.message_id, delay)
+                    if user_id:
+                        track_msg(user_id, msg)
+                    return msg
+                except Exception as exc:
+                    print(f"[channel_preview] rich carousel send failed channel={ch_data.get('channel_id')}: {exc}", flush=True)
+
+            # Normal Telegram keyboards sit under the caption, so keep this
+            # fallback caption short and place navigation in the first row.
+            fallback_markup = InlineKeyboardMarkup()
+            fallback_markup.row(*navigation_markup.keyboard[0])
+            for row in getattr(reply_markup, "keyboard", []) or []:
+                fallback_markup.keyboard.append(row)
+            caption = f"🎬 Preview {index + 1}/{len(media_items)}"
+            msg = _send_preview_media(chat_id, item, caption, fallback_markup, parse_mode='HTML')
+            schedule_delete(chat_id, msg.message_id, delay)
+            if user_id:
+                track_msg(user_id, msg)
+            details_msg = bot.send_message(
+                chat_id, text, parse_mode="HTML", vanish_delay=delay,
+            )
+            schedule_delete(chat_id, details_msg.message_id, delay)
+            return msg
         else:
             caption = text
         item = media_items[0]
@@ -3089,7 +3139,7 @@ def cb_channel_preview_navigation(call):
         text, markup = build_free_group_join(ch_data, call.from_user.id)
     else:
         text, markup = _build_plan_selection(ch_data, call.from_user.id)
-    markup.row(
+    navigation_markup = InlineKeyboardMarkup().row(
         InlineKeyboardButton("◀️ Previous", callback_data=f"chprevprev_{ch_id}_{index}"),
         InlineKeyboardButton("Next ▶️", callback_data=f"chprevnext_{ch_id}_{index}"),
     )
@@ -3099,13 +3149,21 @@ def cb_channel_preview_navigation(call):
         edited_rich = _edit_rich_media_message(
             call.message.chat.id, call.message.message_id, caption, markup,
             item['type'], item['file_id'], parse_mode='HTML',
+            media_buttons_after_media=navigation_markup,
         )
         if not edited_rich:
+            fallback_markup = InlineKeyboardMarkup()
+            fallback_markup.row(*navigation_markup.keyboard[0])
+            for row in getattr(markup, "keyboard", []) or []:
+                fallback_markup.keyboard.append(row)
             bot.edit_message_media(
-                media=_preview_input_media(item['type'], item['file_id'], caption=caption, parse_mode='HTML'),
+                media=_preview_input_media(
+                    item['type'], item['file_id'],
+                    caption=f"🎬 Preview {index + 1}/{len(media_items)}", parse_mode='HTML',
+                ),
                 chat_id=call.message.chat.id,
                 message_id=call.message.message_id,
-                reply_markup=markup,
+                reply_markup=fallback_markup,
             )
         bot.answer_callback_query(call.id)
     except Exception as e:
