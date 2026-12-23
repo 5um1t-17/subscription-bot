@@ -3314,7 +3314,7 @@ def build_cart_summary(user_id):
     return text, markup
 
 RANK_BADGES = {1: "1.", 2: "2.", 3: "3."}  # top three positions
-CHANNEL_NEW_TAG = "⁽ᴺᴱᵂ⁾˖✧"
+CHANNEL_NEW_TAG = "⁽ᴺᴱᵂ⁾"
 CHANNEL_FREE_TAG = "⁽ᶠᴿᴱᴱ⁾˖✧"
 SMALL_TAG_CHARS = str.maketrans({
     "A": "ᴬ", "B": "ᴮ", "C": "ᶜ", "D": "ᴰ", "E": "ᴱ", "F": "ᶠ",
@@ -3406,7 +3406,10 @@ def _ensure_channel_order(admin_id):
 def channel_button_label(ch, position, recent_channel_ids=None):
     """Clean minimal style: top-3 by position get a medal + name, everything else gets
     a plain running number + name. Paused channels get a ⏸ prefix."""
-    name = ch['name']
+    name = str(ch.get('name') or "Channel")
+    # Older/imported channel titles may begin with a plus decoration. Don't
+    # repeat that icon in the premium/free group picker labels.
+    name = re.sub(r"^\s*(?:➕|✚|✛|✜|\+)\s*", "", name)
     if ch.get('paused'):
         name = f"⏸ {name}"
     badge = RANK_BADGES.get(position)
