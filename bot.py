@@ -2994,11 +2994,54 @@ def _preview_input_media(media_type, file_id, **options):
     return media_cls(file_id, **options)
 
 
+def _build_rich_preview_collage(media_items, caption, markup):
+    """Build one Rich Message containing a photo/video collage and its buttons."""
+    if (InputRichMessage is None or InputRichMessageMedia is None
+            or not callable(getattr(bot, "send_rich_message", None))
+            or not media_items or any(item.get("type") not in ("photo", "video") for item in media_items)):
+        return None
+    buttons_html = _rich_buttons_html(markup)
+    if buttons_html is None:
+        return None
+
+    media = []
+    blocks = []
+    for index, item in enumerate(media_items, start=1):
+        media_id = f"channel_preview_{index}"
+        media_type = item["type"]
+        media_input = _preview_input_media(media_type, item["file_id"])
+        media.append(InputRichMessageMedia(id=media_id, media=media_input))
+        if media_type == "video":
+            blocks.append(f'<video src="tg://video?id={media_id}"></video>')
+        else:
+            blocks.append(f'<img src="tg://photo?id={media_id}"/>')
+
+    safe_caption = str(caption or "")
+    collage = "<tg-collage>" + "".join(blocks)
+    if safe_caption:
+        collage += f"<figcaption>{safe_caption}</figcaption>"
+    collage += "</tg-collage>"
+    return InputRichMessage(html=collage + buttons_html, media=media)
+
+
 def _send_channel_preview(chat_id, ch_data, text, reply_markup, user_id=None, delay=MENU_VANISH_SECONDS):
-    """Send one preview item with navigation and plan buttons in the same message."""
+    """Send previews and plan buttons together, using a collage for photo/video sets."""
     media_items = _channel_preview_media(ch_data)
     if media_items:
         if len(media_items) > 1:
+            rich_collage = _build_rich_preview_collage(media_items, text, reply_markup)
+            if rich_collage is not None:
+                try:
+                    msg = bot.send_rich_message(chat_id, rich_collage)
+                    schedule_delete(chat_id, msg.message_id, delay)
+                    if user_id:
+                        track_msg(user_id, msg)
+                    return msg
+                except Exception as exc:
+                    print(f"[channel_preview] rich collage send failed channel={ch_data.get('channel_id')}: {exc}", flush=True)
+
+            # Documents cannot be shown in a photo/video collage. Keep the
+            # existing carousel as a fallback for unsupported media or clients.
             index = 0
             reply_markup.row(
                 InlineKeyboardButton("◀️ Previous", callback_data=f"chprevprev_{ch_data['channel_id']}_{index}"),
