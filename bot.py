@@ -3409,9 +3409,7 @@ def channel_button_label(ch, position, recent_channel_ids=None):
     name = str(ch.get('name') or "Channel")
     # Older/imported channel titles may begin with a plus decoration. Don't
     # repeat that icon in the premium/free group picker labels.
-    name = re.sub(r"^\s*(?:➕|✚|✛|✜|\+)\s*", "", name)
-    if ch.get('paused'):
-        name = f"⏸ {name}"
+    name = re.sub(r"^\s*(?:➕|🔷|🔹|✚|✛|✜|\+)\s*", "", name)
     badge = RANK_BADGES.get(position)
     position_label = f"{badge} {name}" if badge else f"{position}. {name}"
     tags = channel_status_tags(ch, recent_channel_ids)

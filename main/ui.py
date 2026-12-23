@@ -224,9 +224,12 @@ def _clean_button_label(text):
         lowered,
     ):
         return _to_sans_serif(label)
-    if re.match(r"^\d+\.\s+", label):
-        icon = "✓" if was_checked else ""
-    elif lowered == "offers":
+    if re.match(r"^\d+\.\s*", label):
+        styled_label = _to_sans_serif(label)
+        for marker, tag in small_tags.items():
+            styled_label = styled_label.replace(marker, tag)
+        return styled_label
+    if lowered == "offers":
         return "🎁 𝒪𝒻𝒻𝑒𝓇𝓈"
     if "premium groups" in lowered:
         icon = "🔹"
