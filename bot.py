@@ -3461,17 +3461,10 @@ def _add_channel_buttons(markup, buttons):
     left_column = buttons[:left_count]
     right_column = buttons[left_count:left_count + paired_count]
     final_button = buttons[-1] if len(buttons) % 2 else None
-
-    def pad_column(column):
-        if not column:
-            return
-        max_length = max(len(str(getattr(button, "text", "") or "")) for button in column)
-        for button in column:
-            label = str(getattr(button, "text", "") or "")
-            button.text = label + ("\u2007" * (max_length - len(label)))
-
-    pad_column(left_column)
-    pad_column(right_column)
+    max_length = max(len(str(getattr(button, "text", "") or "")) for button in buttons)
+    for button in buttons:
+        label = str(getattr(button, "text", "") or "")
+        button.text = label + ("\u2007" * (max_length - len(label)))
     for index, left_button in enumerate(left_column):
         if index < len(right_column):
             markup.row(left_button, right_column[index])
