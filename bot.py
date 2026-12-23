@@ -3405,13 +3405,14 @@ def _ensure_channel_order(admin_id):
 
 def channel_button_label(ch, position, recent_channel_ids=None):
     """Clean minimal style: top-3 by position get a medal + name, everything else gets
-    a plain running number + name. Paused channels get a ⏸ prefix."""
+    a plain running number + name. Paused channels are marked with ⏸ after the number."""
     name = str(ch.get('name') or "Channel")
     # Older/imported channel titles may begin with a plus decoration. Don't
     # repeat that icon in the premium/free group picker labels.
     name = re.sub(r"^\s*(?:➕|🔷|🔹|✚|✛|✜|\+)\s*", "", name)
+    state_prefix = "⏸ " if ch.get('paused') else ""
     badge = RANK_BADGES.get(position)
-    position_label = f"{badge} {name}" if badge else f"{position}. {name}"
+    position_label = f"{badge} {state_prefix}{name}" if badge else f"{position}. {state_prefix}{name}"
     tags = channel_status_tags(ch, recent_channel_ids)
     return f"{position_label}   {tags}" if tags else position_label
 
@@ -3450,6 +3451,12 @@ def channel_list_button(label, ch, callback_data, position=None, highlight_top_t
         delattr(button, "_rich_style_override")
     return button
 
+
+def _add_buttons_in_two_columns(markup, buttons):
+    """Add channel buttons in balanced two-button rows."""
+    for index in range(0, len(buttons), 2):
+        markup.row(*buttons[index:index + 2])
+
 def build_channel_list(user_id, back_to_menu=False):
     """Builds the (text, markup) for browsing all channels, with a cart button if the
     user already has items waiting. Returns (None, None) if no channels exist.
@@ -3464,15 +3471,17 @@ def build_channel_list(user_id, back_to_menu=False):
         for item in get_cart(user_id)
         if item.get('channel_id') is not None
     }
+    channel_buttons = []
     for i, ch in enumerate(channels, start=1):
         selected_mark = "✓ " if int(ch['channel_id']) in cart_channel_ids else ""
-        markup.add(channel_list_button(
+        channel_buttons.append(channel_list_button(
             f"{selected_mark}{channel_button_label(ch, i, recent_channel_ids)}",
             ch,
             f"browse_{ch['channel_id']}",
             position=i,
             highlight_top_three=True,
         ))
+    _add_buttons_in_two_columns(markup, channel_buttons)
 
     if not channels:
         return None, None
@@ -3669,13 +3678,15 @@ def build_free_group_list(user_id):
     channels = get_free_channels(ADMIN_ID)
     recent_channel_ids = recently_added_channel_ids(ADMIN_ID)
     markup = InlineKeyboardMarkup()
+    channel_buttons = []
     for i, ch in enumerate(channels, start=1):
-        markup.add(channel_list_button(
+        channel_buttons.append(channel_list_button(
             channel_button_label(ch, i, recent_channel_ids),
             ch,
             f"freebrowse_{ch['channel_id']}",
             position=i,
         ))
+    _add_buttons_in_two_columns(markup, channel_buttons)
     if not channels:
         return None, None
     markup.add(InlineKeyboardButton("🆓 𝙁𝙧𝙚𝙚 𝙂𝙧𝙤𝙪𝙥𝙨", callback_data="main_free_groups"))
@@ -4479,13 +4490,15 @@ def render_search_results(chat_id, message_id, user_id, keyword, page=0, message
     recent_channel_ids = recently_added_channel_ids(ADMIN_ID)
 
     markup = InlineKeyboardMarkup()
+    channel_buttons = []
     for ch in page_items:
         real_pos = position_map.get(ch['channel_id'])
         label = channel_button_label(ch, real_pos, recent_channel_ids) if real_pos else ch['name']
-        markup.add(channel_list_button(
+        channel_buttons.append(channel_list_button(
             label, ch, f"browse_{ch['channel_id']}", position=real_pos,
             highlight_top_three=True,
         ))
+    _add_buttons_in_two_columns(markup, channel_buttons)
 
     nav = []
     if page > 0:
@@ -8352,13 +8365,15 @@ def show_channel_list(chat_id, message_id=None):
     channels = get_sorted_channels(ADMIN_ID)
     recent_channel_ids = recently_added_channel_ids(ADMIN_ID)
     count = 0
+    channel_buttons = []
     for idx, ch in enumerate(channels, start=1):
         tags = channel_status_tags(ch, recent_channel_ids)
         label = f"{idx}. {ch['name']}"
         if tags:
             label += f"   {tags}"
-        markup.add(InlineKeyboardButton(label, callback_data=f"manage_{ch['channel_id']}"))
+        channel_buttons.append(InlineKeyboardButton(label, callback_data=f"manage_{ch['channel_id']}"))
         count += 1
+    _add_buttons_in_two_columns(markup, channel_buttons)
 
     markup.add(InlineKeyboardButton("➕ Add New Channel", callback_data="add_new"))
     markup.add(InlineKeyboardButton("⬅️ Admin Panel", callback_data="admin_home"))
