@@ -2921,7 +2921,7 @@ def _build_plan_selection(ch_data, user_id=None):
     try:
         for tr in free_trials_col.find({"channel_id": ch_data['channel_id'], "enabled": True}).sort("created_at", 1):
             markup.add(InlineKeyboardButton(
-                f"🎁 {_free_trial_display_name(tr.get('duration_minutes'))} — FREE",
+                f"🎁 {_free_trial_display_name(tr.get('duration_minutes'))}",
                 callback_data=f"trialclaim_{tr['trial_id']}",
                 style="success",
             ))
