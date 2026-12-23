@@ -3456,11 +3456,11 @@ def _add_channel_buttons(markup, buttons):
     """Add aligned channel buttons in two columns, numbered down each column."""
     if not buttons:
         return
-    left_count = (len(buttons) + 1) // 2
+    paired_count = len(buttons) // 2
+    left_count = paired_count
     left_column = buttons[:left_count]
-    right_column = buttons[left_count:]
-    for button in right_column:
-        button.text = f"│ {getattr(button, 'text', '') or ''}"
+    right_column = buttons[left_count:left_count + paired_count]
+    final_button = buttons[-1] if len(buttons) % 2 else None
 
     def pad_column(column):
         if not column:
@@ -3477,6 +3477,8 @@ def _add_channel_buttons(markup, buttons):
             markup.row(left_button, right_column[index])
         else:
             markup.row(left_button)
+    if final_button is not None:
+        markup.row(final_button)
 
 def build_channel_list(user_id, back_to_menu=False):
     """Builds the (text, markup) for browsing all channels, with a cart button if the
