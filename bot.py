@@ -2949,7 +2949,7 @@ def _build_plan_selection(ch_data, user_id=None):
     if contact_url:
         markup.add(InlineKeyboardButton("📞 𝘾𝙤𝙣𝙩𝙖𝙘𝙩 𝘼𝙙𝙢𝙞𝙣", url=contact_url))
     desc_part = f"<br><br><br>📝 <b>About:</b> <b><i>{escape(ch_data['description'])}</i></b>" if ch_data.get('description') else ""
-    text = ("<code>Yoo 👀</code>\n\n"
+    text = ("<code>Yoo 👀</code><br>"
             "<code>Ab yaha tak agaya hai to plan bhi lele dalle 😁</code>"
             f"<br><br><br><code>You're joining:</code> <b>{escape(_to_bold_serif(ch_data['name']))}</b> 👇{desc_part}"
             "<br><br>Choose a plan below:")
@@ -8351,14 +8351,9 @@ def show_channel_list(chat_id, message_id=None):
     channels = get_sorted_channels(ADMIN_ID)
     recent_channel_ids = recently_added_channel_ids(ADMIN_ID)
     count = 0
-    last_emoji = None
-    emoji_pool = [e for e in FACE_EMOJIS if str(e).strip()] if FACE_EMOJIS else ["✨", "💎", "⭐", "🔥"]
     for idx, ch in enumerate(channels, start=1):
-        candidates = [e for e in emoji_pool if e != last_emoji]
-        emoji = random.choice(candidates if candidates else emoji_pool)
-        last_emoji = emoji
         tags = channel_status_tags(ch, recent_channel_ids)
-        label = f"{emoji} {idx}. {ch['name']}"
+        label = f"{idx}. {ch['name']}"
         if tags:
             label += f"   {tags}"
         markup.add(InlineKeyboardButton(label, callback_data=f"manage_{ch['channel_id']}"))
