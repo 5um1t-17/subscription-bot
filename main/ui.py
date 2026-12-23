@@ -209,6 +209,9 @@ def _clean_button_label(text):
 
     # Replace any existing decorative prefix with one consistent icon selected
     # from the button's purpose.
+    was_checked = label.startswith("✓ ")
+    if was_checked:
+        label = label[2:].lstrip()
     while label and unicodedata.category(label[0]) in ("Mn", "Cf", "Sk", "So"):
         label = label[1:]
     label = label.lstrip()
@@ -221,7 +224,9 @@ def _clean_button_label(text):
         lowered,
     ):
         return _to_sans_serif(label)
-    if lowered == "offers":
+    if re.match(r"^\d+\.\s+", label):
+        icon = "✓" if was_checked else ""
+    elif lowered == "offers":
         return "🎁 𝒪𝒻𝒻𝑒𝓇𝓈"
     if "premium groups" in lowered:
         icon = "🔹"
