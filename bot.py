@@ -3453,9 +3453,30 @@ def channel_list_button(label, ch, callback_data, position=None, highlight_top_t
 
 
 def _add_channel_buttons(markup, buttons):
-    """Add numbered channel buttons in one clear vertical sequence."""
-    for button in buttons:
-        markup.add(button)
+    """Add aligned channel buttons in two columns, numbered down each column."""
+    if not buttons:
+        return
+    left_count = (len(buttons) + 1) // 2
+    left_column = buttons[:left_count]
+    right_column = buttons[left_count:]
+    for button in right_column:
+        button.text = f"│ {getattr(button, 'text', '') or ''}"
+
+    def pad_column(column):
+        if not column:
+            return
+        max_length = max(len(str(getattr(button, "text", "") or "")) for button in column)
+        for button in column:
+            label = str(getattr(button, "text", "") or "")
+            button.text = label + ("\u2007" * (max_length - len(label)))
+
+    pad_column(left_column)
+    pad_column(right_column)
+    for index, left_button in enumerate(left_column):
+        if index < len(right_column):
+            markup.row(left_button, right_column[index])
+        else:
+            markup.row(left_button)
 
 def build_channel_list(user_id, back_to_menu=False):
     """Builds the (text, markup) for browsing all channels, with a cart button if the
