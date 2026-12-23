@@ -3036,9 +3036,11 @@ def _build_rich_preview_collage(media_items, caption, markup):
 
     safe_caption = str(caption or "")
     collage = "<tg-collage>" + "".join(blocks)
-    if safe_caption:
-        collage += f"<figcaption>{safe_caption}</figcaption>"
     collage += "</tg-collage>"
+    if safe_caption:
+        # Keep channel/plan copy in the regular message body. Telegram styles
+        # figcaption text as secondary, muted media-caption copy.
+        collage += f"<p>{safe_caption}</p>"
     return InputRichMessage(html=collage + buttons_html, media=media)
 
 
