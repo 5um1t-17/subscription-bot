@@ -3452,18 +3452,10 @@ def channel_list_button(label, ch, callback_data, position=None, highlight_top_t
     return button
 
 
-def _add_buttons_in_two_columns(markup, buttons):
-    """Fill the left column top-to-bottom, then the right column."""
-    if not buttons:
-        return
-    left_count = (len(buttons) + 1) // 2
-    left_column = buttons[:left_count]
-    right_column = buttons[left_count:]
-    for index, left_button in enumerate(left_column):
-        if index < len(right_column):
-            markup.row(left_button, right_column[index])
-        else:
-            markup.row(left_button)
+def _add_channel_buttons(markup, buttons):
+    """Add numbered channel buttons in one clear vertical sequence."""
+    for button in buttons:
+        markup.add(button)
 
 def build_channel_list(user_id, back_to_menu=False):
     """Builds the (text, markup) for browsing all channels, with a cart button if the
@@ -3489,7 +3481,7 @@ def build_channel_list(user_id, back_to_menu=False):
             position=i,
             highlight_top_three=True,
         ))
-    _add_buttons_in_two_columns(markup, channel_buttons)
+    _add_channel_buttons(markup, channel_buttons)
 
     if not channels:
         return None, None
@@ -3694,7 +3686,7 @@ def build_free_group_list(user_id):
             f"freebrowse_{ch['channel_id']}",
             position=i,
         ))
-    _add_buttons_in_two_columns(markup, channel_buttons)
+    _add_channel_buttons(markup, channel_buttons)
     if not channels:
         return None, None
     markup.add(InlineKeyboardButton("🆓 𝙁𝙧𝙚𝙚 𝙂𝙧𝙤𝙪𝙥𝙨", callback_data="main_free_groups"))
@@ -4506,7 +4498,7 @@ def render_search_results(chat_id, message_id, user_id, keyword, page=0, message
             label, ch, f"browse_{ch['channel_id']}", position=real_pos,
             highlight_top_three=True,
         ))
-    _add_buttons_in_two_columns(markup, channel_buttons)
+    _add_channel_buttons(markup, channel_buttons)
 
     nav = []
     if page > 0:
@@ -8381,7 +8373,7 @@ def show_channel_list(chat_id, message_id=None):
             label += f"   {tags}"
         channel_buttons.append(InlineKeyboardButton(label, callback_data=f"manage_{ch['channel_id']}"))
         count += 1
-    _add_buttons_in_two_columns(markup, channel_buttons)
+    _add_channel_buttons(markup, channel_buttons)
 
     markup.add(InlineKeyboardButton("➕ Add New Channel", callback_data="add_new"))
     markup.add(InlineKeyboardButton("⬅️ Admin Panel", callback_data="admin_home"))
