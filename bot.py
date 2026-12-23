@@ -3453,9 +3453,17 @@ def channel_list_button(label, ch, callback_data, position=None, highlight_top_t
 
 
 def _add_buttons_in_two_columns(markup, buttons):
-    """Add channel buttons in balanced two-button rows."""
-    for index in range(0, len(buttons), 2):
-        markup.row(*buttons[index:index + 2])
+    """Fill the left column top-to-bottom, then the right column."""
+    if not buttons:
+        return
+    left_count = (len(buttons) + 1) // 2
+    left_column = buttons[:left_count]
+    right_column = buttons[left_count:]
+    for index, left_button in enumerate(left_column):
+        if index < len(right_column):
+            markup.row(left_button, right_column[index])
+        else:
+            markup.row(left_button)
 
 def build_channel_list(user_id, back_to_menu=False):
     """Builds the (text, markup) for browsing all channels, with a cart button if the
