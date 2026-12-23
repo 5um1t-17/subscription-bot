@@ -3412,9 +3412,17 @@ def channel_button_label(ch, position, recent_channel_ids=None):
     name = re.sub(r"^\s*(?:➕|🔷|🔹|✚|✛|✜|\+)\s*", "", name)
     state_prefix = "⏸ " if ch.get('paused') else ""
     badge = RANK_BADGES.get(position)
-    position_label = f"{badge} {state_prefix}{name}" if badge else f"{position}. {state_prefix}{name}"
     tags = channel_status_tags(ch, recent_channel_ids)
-    return f"{position_label}   {tags}" if tags else position_label
+    number_prefix = f"{badge} " if badge else f"{position}. "
+    tag_suffix = f"   {tags}" if tags else ""
+    # Telegram inline buttons have limited width, especially in two-column lists.
+    # Keep long channel titles from running into the rounded button edge; the full
+    # channel title is shown after the user opens its details.
+    max_label_chars = 22
+    available_name_chars = max(6, max_label_chars - len(number_prefix) - len(state_prefix) - len(tag_suffix))
+    if len(name) > available_name_chars:
+        name = name[:available_name_chars - 1].rstrip() + "…"
+    return f"{number_prefix}{state_prefix}{name}{tag_suffix}"
 
 def channel_list_button(label, ch, callback_data, position=None, highlight_top_three=False):
     """Build a channel button using its admin-selected color, if present."""
@@ -3461,16 +3469,16 @@ def _add_channel_buttons(markup, buttons):
     left_column = buttons[:left_count]
     right_column = buttons[left_count:left_count + paired_count]
     final_button = buttons[-1] if len(buttons) % 2 else None
-    max_length = max(len(str(getattr(button, "text", "") or "")) for button in buttons)
-    for button in buttons:
-        label = str(getattr(button, "text", "") or "")
-        button.text = label + ("\u2007" * (max_length - len(label)))
     for index, left_button in enumerate(left_column):
         if index < len(right_column):
             markup.row(left_button, right_column[index])
         else:
             markup.row(left_button)
     if final_button is not None:
+        label = str(getattr(final_button, "text", "") or "").strip()
+        # The final full-width button renders slightly left-heavy with variable
+        # width emoji and digits, so give it one extra figure space on the left.
+        final_button.text = "\u2007" + label.center(36, "\u2007")
         markup.row(final_button)
 
 def build_channel_list(user_id, back_to_menu=False):
