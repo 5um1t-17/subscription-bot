@@ -8980,7 +8980,7 @@ def _continue_channel_add_setup(ch_id):
         return
     if channel.get("new_channel_announcement_status") == "pending":
         if channel.get("new_channel_trial_setup_done"):
-            _announce_new_channel_to_users(ch_id)
+            _prompt_new_channel_announcement_title(ch_id)
         else:
             prompt = send_prompt(
                 ADMIN_ID,
@@ -8999,7 +8999,7 @@ def _save_initial_channel_trial(message, ch_id):
             {"channel_id": int(ch_id), "new_channel_announcement_status": "pending"},
             {"$set": {"new_channel_trial_setup_done": True}},
         )
-        _announce_new_channel_to_users(ch_id)
+        _prompt_new_channel_announcement_title(ch_id)
         return
     try:
         duration = parse_duration_only(raw)
@@ -9047,14 +9047,50 @@ def _save_initial_channel_trial(message, ch_id):
         )
         bot.register_next_step_handler(prompt, _save_initial_channel_trial, int(ch_id))
         return
-    _announce_new_channel_to_users(ch_id)
+    _prompt_new_channel_announcement_title(ch_id)
+
+
+def _prompt_new_channel_announcement_title(ch_id):
+    prompt = send_prompt(
+        ADMIN_ID,
+        "📣 Send a custom announcement heading, such as This group is back!\n"
+        "Send /skip to use the default heading. The group name and Join button will be added automatically.",
+    )
+    bot.register_next_step_handler(prompt, _save_new_channel_announcement_title, int(ch_id))
+
+
+def _save_new_channel_announcement_title(message, ch_id):
+    raw = (getattr(message, "text", None) or "").strip()
+    if raw.lower() in ("/skip", "skip", "/cancel", "cancel"):
+        title = None
+    elif not raw or len(raw) > 200:
+        prompt = send_prompt(ADMIN_ID, "Send a heading of up to 200 characters, or /skip for the default.")
+        bot.register_next_step_handler(prompt, _save_new_channel_announcement_title, int(ch_id))
+        return
+    else:
+        title = raw
+    update = ({"$set": {"new_channel_announcement_title": title}} if title
+              else {"$unset": {"new_channel_announcement_title": ""}})
+    result = channels_col.update_one(
+        {"channel_id": int(ch_id), "new_channel_announcement_status": "pending"}, update
+    )
+    if result.matched_count:
+        _announce_new_channel_to_users(ch_id)
+    else:
+        send_admin_reply("This channel announcement is no longer pending.")
+
+
+def _new_channel_announcement_title(channel):
+    custom = channel.get("new_channel_announcement_title")
+    if custom:
+        return escape(_minimal_message_text(custom))
+    return "🆓 Free group added" if channel.get("is_free") else "🆕 New group added to the bot"
 
 
 def _build_new_channel_announcement(channel, trials):
-    name = _minimal_message_text(channel.get("name") or "New group/channel")
-    is_free = bool(channel.get("is_free"))
-    title = "🆓 Free group added" if is_free else "🆕 New group added to the bot"
-    lines = [title, "", name]
+    name = escape(_minimal_message_text(channel.get("name") or "New group/channel"))
+    title = _new_channel_announcement_title(channel)
+    lines = [title, "", f"Group Name : <b>{name}</b>"]
     if trials:
         lines.append("")
         lines.extend(f"🎁 Explore free trial: {format_label(trial.get('duration_minutes'))}" for trial in trials)
@@ -9068,7 +9104,7 @@ def _send_new_channel_announcement(chat_id, channel, text, markup, media=None):
             return True
         except Exception as e:
             print(f"[new_channel] preview send failed for user {chat_id}, retrying text-only: {e}", flush=True)
-    bot.send_message(chat_id, text, reply_markup=markup, vanish_delay=None)
+    bot.send_message(chat_id, text, reply_markup=markup, parse_mode="HTML", vanish_delay=None)
     return True
 
 
@@ -9168,11 +9204,11 @@ def _announce_new_channel_to_users_worker_inner(ch_id):
     trials = list(free_trials_col.find({"channel_id": int(ch_id), "enabled": True}).sort("created_at", 1))
     text = _build_new_channel_announcement(channel, trials)
     if len(text) > 900:
-        title = "🆓 Free group added" if channel.get("is_free") else "🆕 New group added to the bot"
-        name = _minimal_message_text(channel.get("name") or "New group/channel")
+        title = _new_channel_announcement_title(channel)
+        name = escape(_minimal_message_text(channel.get("name") or "New group/channel"))
         trial = trials[0] if trials else None
         trial_text = f"\n\n🎁 Explore free trial: {format_label(trial.get('duration_minutes'))}" if trial else ""
-        text = f"{title}\n\n{name}{trial_text}"
+        text = f"{title}\n\nGroup Name : <b>{name}</b>{trial_text}"
     markup = InlineKeyboardMarkup().add(
         InlineKeyboardButton(
             "Join Now" if channel.get("is_free") else "Join",
