@@ -2191,7 +2191,10 @@ def _rich_buttons_html(markup):
     for row in getattr(markup, "keyboard", None) or []:
         buttons = []
         for button in row:
-            label = escape(str(getattr(button, "text", "") or ""))
+            # Rich buttons use their own rendering. Preserve a readable icon
+            # even when the native keyboard carries a custom emoji ID.
+            fallback_icon = getattr(button, "_custom_icon_fallback", None)
+            label = escape((f"{fallback_icon} " if fallback_icon else "") + str(getattr(button, "text", "") or ""))
             callback_data = getattr(button, "callback_data", None)
             url = getattr(button, "url", None)
             style = _rich_button_style(button)

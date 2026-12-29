@@ -12,6 +12,49 @@ _INDIVIDUAL_BUTTON_STYLES = {}
 _BUTTON_STYLE_CATALOG = {}
 _BUTTON_CATALOG_CALLBACK = None
 
+# Telegram custom emoji IDs. Where several designs share a fallback, use the
+# first supplied design for automatic button icons.
+CUSTOM_BUTTON_EMOJI_IDS = {
+    "☠": "6221889985209967747",
+    "🎁": "6224328942518542863",
+    "⭐": "6224212574674624214",
+    "👋": "6224462498821579450",
+    "🙋": "6222028867272451005",
+    "😓": "6224250585135194803",
+    "✔": "6224109272121222524",
+    "🌟": "6224332172333949565",
+    "👍": "6224251143480941935",
+    "🙅": "6221909072044630648",
+    "🔥": "6224259668991025791",
+    "✅": "6224196374057986699",
+    "🚨": "6224387933894354612",
+    "👆": "6224073881590701646",
+    "🍏": "6224252389021459825",
+    "📞": "6221943242804438751",
+    "📊": "6224240114004927438",
+    "💰": "6224387014771352176",
+    "🔔": "6221761819090887073",
+    "📣": "6224106351543459663",
+    "🥇": "6224399182413702351",
+    "🥈": "6224119163430905432",
+    "🔒": "6224188660296721123",
+    "🔍": "6222063592083039576",
+    "🛒": "6224140951799998179",
+    "💳": "6224164934897378009",
+    "🛡": "6224513742076388019",
+    "👤": "6222105571093389816",
+}
+
+# Additional designs supplied for the same fallback emoji. Keep them available
+# for explicit selection through a button's icon_custom_emoji_id argument.
+CUSTOM_BUTTON_EMOJI_ALTERNATIVES = {
+    "🎁": ("6222224537392522359", "6224058651636672676"),
+    "🌟": ("6224022445062365570", "6224089523861595570", "6222248761008070866"),
+    "👆": ("6224360304369738337", "6224509094921773821", "6221732024902755403", "6221892119808714203"),
+    "✅": ("6222232264038686862", "6224020344823357132"),
+    "📣": ("6224353952113108803",),
+}
+
 
 def set_global_button_style(style):
     """Set the style override applied to every newly-created bot button."""
@@ -338,7 +381,20 @@ def InlineKeyboardButton(text=None, *args, **kwargs):
         kwargs["text"] = _clean_button_label(kwargs["text"])
     else:
         text = _clean_button_label(text)
+    # Apply the icon after label cleanup so its regular fallback is not doubled.
+    if isinstance(text, str) and not kwargs.get("icon_custom_emoji_id"):
+        icon = text[:1]
+        emoji_id = CUSTOM_BUTTON_EMOJI_IDS.get(icon)
+        remainder = text[1:].lstrip("\ufe0f").lstrip()
+        if emoji_id and remainder:
+            kwargs["icon_custom_emoji_id"] = emoji_id
+            kwargs["_custom_icon_fallback"] = icon
+    fallback_icon = kwargs.pop("_custom_icon_fallback", None)
+    if fallback_icon:
+        text = remainder
     button = _TelegramInlineKeyboardButton(text, *args, **kwargs)
+    if fallback_icon:
+        button._custom_icon_fallback = fallback_icon
     if button_id:
         button._style_catalog_id = button_id
     if rich_style:
