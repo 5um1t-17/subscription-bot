@@ -8085,6 +8085,47 @@ def start_handler(message):
 
 # --- USER: EXTRA COMMANDS (/buy, /myplans, /help) ---
 
+@bot.message_handler(commands=['emojitest'])
+def admin_emoji_test(message):
+    if not message.from_user or not is_admin_user_id(message.from_user.id) or message.chat.type != "private":
+        return
+    samples = (
+        ("🐺", "6127636064610818291", "Red Neon Wolf"),
+        ("🐺", "6127636064610818291", "Blue Neon Wolf"),
+        ("🖤", "6026236216079290036", "Dark Shadow Face"),
+        ("😈", "6025929233291809651", "Black Mask Face"),
+        ("❤️", "5352918496642604333", "Black Heart Neon Border"),
+        ("💔", "6078087767106001151", "Broken Purple Heart"),
+        ("➡️", "6285315214673975495", "Neon Arrow Right"),
+        ("⚠️", "5420323339723881652", "Red Warning Triangle"),
+        ("🩸", "5352727529511723136", "Red Heart Pulse"),
+        ("☠️", "5253539825360843975", "Skull Ghost"),
+        ("🍼", "6226493198013830325", "Baby Neon Text"),
+    )
+    try:
+        stickers = bot.get_custom_emoji_stickers(list(dict.fromkeys(s[1] for s in samples)))
+        actual_fallbacks = {str(s.custom_emoji_id): s.emoji for s in stickers
+                            if getattr(s, "custom_emoji_id", None) and getattr(s, "emoji", None)}
+    except Exception as exc:
+        bot.send_message(message.chat.id, f"Could not look up emoji IDs: {escape(str(exc))}",
+                         parse_mode="HTML", vanish_delay=None)
+        return
+    for fallback, emoji_id, label in samples:
+        if emoji_id not in actual_fallbacks:
+            bot.send_message(message.chat.id, f"{label}: ID {emoji_id} was not returned by Telegram.",
+                             vanish_delay=None)
+            continue
+        try:
+            bot.send_message(
+                message.chat.id,
+                f'<tg-emoji emoji-id="{emoji_id}">{escape(actual_fallbacks[emoji_id])}</tg-emoji> {escape(label)}',
+                parse_mode="HTML", vanish_delay=None,
+            )
+        except Exception as exc:
+            bot.send_message(message.chat.id, f"{label}: Telegram rejected the sample ({escape(str(exc))})",
+                             parse_mode="HTML", vanish_delay=None)
+
+
 @bot.message_handler(commands=['buy'])
 def buy_handler(message):
     try:
