@@ -12417,8 +12417,13 @@ def show_active_users(chat_id, user_id=None, message=None, page=0, per_page=20, 
             if uid not in user_sub_details:
                 user_sub_details[uid] = {
                     'username': s.get('username'),
+                    'first_name': s.get('first_name'),
                     'channel_ids': []
                 }
+            else:
+                for field in ('username', 'first_name'):
+                    if not user_sub_details[uid].get(field) and s.get(field):
+                        user_sub_details[uid][field] = s[field]
             user_sub_details[uid]['channel_ids'].append(ch_id)
         except (TypeError, ValueError):
             continue
@@ -12437,15 +12442,14 @@ def show_active_users(chat_id, user_id=None, message=None, page=0, per_page=20, 
 
     # Enrich with firstname from seen_users / chat_members if username is missing
     for uid, info in user_sub_details.items():
-        if not info.get('username'):
+        if not info.get('username') or not info.get('first_name'):
             try:
-                seen = seen_users_col.find_one({"user_id": uid})
-                if seen and seen.get('first_name'):
-                    info['first_name'] = seen.get('first_name')
-                else:
-                    member = chat_members_col.find_one({"user_id": uid})
-                    if member and member.get('first_name'):
-                        info['first_name'] = member.get('first_name')
+                query = {"user_id": {"$in": [uid, str(uid)]}}
+                for source in (seen_users_col, chat_members_col):
+                    record = source.find_one(query) or {}
+                    for field in ('username', 'first_name'):
+                        if not info.get(field) and record.get(field):
+                            info[field] = record[field]
             except Exception:
                 pass
 
@@ -12459,7 +12463,8 @@ def show_active_users(chat_id, user_id=None, message=None, page=0, per_page=20, 
     end = min(start + per_page, total)
     page_uids = sorted_uids[start:end]
 
-    lines = [f"👥 Active Subscribers ({start+1}-{end} of {total}):"]
+    lines = [f"👥 Active Subscribers ({start+1}-{end} of {total}):",
+             "Users without a username are listed by name or user ID."]
     lines.append("")
 
     for uid in page_uids:
@@ -12475,7 +12480,7 @@ def show_active_users(chat_id, user_id=None, message=None, page=0, per_page=20, 
         else:
             label = f"User {uid}"
 
-        lines.append(f"{label} [{count}]")
+        lines.append(f"{escape_markdown(str(label))} · ID {uid} [{count}]")
 
     text = "\n".join(lines)
 
@@ -12493,9 +12498,9 @@ def show_active_users(chat_id, user_id=None, message=None, page=0, per_page=20, 
             display = f"User {uid}"
 
         count = user_sub_counts[uid]
-        btn_label = f"{display} [{count}]"
-        if len(btn_label) > 30:
-            btn_label = display
+        btn_label = f"{display} · {uid}" if display != f"User {uid}" else display
+        if len(btn_label) > 40:
+            btn_label = f"{display[:max(1, 37 - len(str(uid)))]}… · {uid}"
 
         markup.add(InlineKeyboardButton(f"❌ {btn_label}", callback_data=f"rmuserlist_{uid}"))
 
@@ -12581,29 +12586,19 @@ def removeuser_handler(message):
             target_uid, _ = _resolve_username_to_id(target, candidate_ids=_admin_active_subscriber_ids())
 
         if target_uid:
-            query = {"user_id": target_uid}
-            if ch_filter:
-                query["channel_id"] = ch_filter
-            user_subs = list(users_col.find(query))
-            if user_subs:
-                count = 0
-                failed = []
-                for s in user_subs:
-                    removed, detail = _kick_from_group(s['channel_id'], s['user_id'])
-                    if removed:
-                        count += 1
-                    else:
-                        failed.append(f"{s['channel_id']}: {detail}")
-                    time.sleep(0.05)
-                _send_revocation_message(target_uid)
-                msg = f"✅ Removed subscription for user `{target_uid}` ({count} channel subscription(s) cleared)."
-                if failed:
-                    msg += "\n\n⚠️ Some bans failed:\n" + "\n".join(failed[:5])
-                send_admin_reply(msg, parse_mode="Markdown")
+            if ch_filter is not None:
+                if ch_filter not in _admin_channel_ids():
+                    send_admin_reply("This channel is not managed by this admin.")
+                    return
+                sub = users_col.find_one({"user_id": {"$in": [target_uid, str(target_uid)]},
+                                          "channel_id": {"$in": [ch_filter, str(ch_filter)]}})
+                if not sub or not is_active_subscription(sub):
+                    send_admin_reply("No active subscription found for this user in that channel.")
+                    return
+                _show_remove_channel_confirmation(message.chat.id, target_uid, ch_filter)
                 return
-            else:
-                send_admin_reply(f"⚠️ No subscriptions found for `{escape_markdown(target)}` ({target_uid}).", parse_mode="Markdown")
-                return
+            show_user_channels(message.chat.id, target_uid, message=message)
+            return
         else:
             send_admin_reply(f"❌ Could not resolve `{escape_markdown(target)}`. Check the spelling (usernames are case-insensitive), try their numeric User ID, or use `/remove` without arguments to pick from the menu.", parse_mode="Markdown")
             return
@@ -12636,6 +12631,17 @@ def cb_rmuser_list(call):
                        message_id=call.message.message_id)
 
 
+def _show_remove_channel_confirmation(chat_id, user_id, channel_id):
+    channel = channels_col.find_one({"channel_id": {"$in": [int(channel_id), str(channel_id)]}})
+    name = escape(str((channel or {}).get("name") or channel_id))
+    markup = InlineKeyboardMarkup()
+    markup.add(InlineKeyboardButton("Yes, remove from this channel",
+                                    callback_data=f"rmuserchconfirm_{user_id}_{channel_id}"))
+    markup.add(InlineKeyboardButton("Back", callback_data=f"rmuserlist_{user_id}"))
+    bot.send_message(chat_id, f"Remove user <code>{user_id}</code> from <b>{name}</b> only?",
+                     reply_markup=markup, parse_mode="HTML")
+
+
 def show_user_channels(chat_id, user_id, message=None, page=0, per_page=20, message_id=None):
     """Show all channels/groups subscribed by a specific user for the admin to selectively remove."""
     now = datetime.now().timestamp()
@@ -12643,10 +12649,13 @@ def show_user_channels(chat_id, user_id, message=None, page=0, per_page=20, mess
 
     # Get all subscriptions for this user in admin's channels
     subs = []
-    for s in users_col.find({"user_id": user_id}):
+    seen_channels = set()
+    for s in users_col.find({"user_id": {"$in": [user_id, str(user_id)]}}):
         try:
-            if int(s['channel_id']) in admin_channel_ids and is_active_subscription(s, now):
+            channel_id = int(s['channel_id'])
+            if channel_id in admin_channel_ids and channel_id not in seen_channels and is_active_subscription(s, now):
                 subs.append(s)
+                seen_channels.add(channel_id)
         except (TypeError, ValueError):
             continue
 
@@ -12664,7 +12673,7 @@ def show_user_channels(chat_id, user_id, message=None, page=0, per_page=20, mess
         return
 
     # Sort by channel_id
-    subs.sort(key=lambda x: x.get('channel_id', ''))
+    subs.sort(key=lambda x: int(x['channel_id']))
 
     # Build user info
     uname = None
@@ -12701,8 +12710,9 @@ def show_user_channels(chat_id, user_id, message=None, page=0, per_page=20, mess
     end = min(start + per_page, total)
     page_subs = subs[start:end]
 
-    lines = [f"👤 {user_label}"]
+    lines = [f"👤 {escape_markdown(str(user_label))}"]
     lines.append(f"📋 Subscribed Channels ({start+1}-{end} of {total}):")
+    lines.append("Select one channel to remove access from that channel only.")
     lines.append("")
 
     for s in page_subs:
@@ -12762,49 +12772,59 @@ def cb_rmuser_ch_confirm(call):
     parts = call.data.split('_')
     user_id = int(parts[1])
     channel_id = parts[2]
-    bot.answer_callback_query(call.id)
-    
-    # Get channel name
-    ch_name = "Unknown channel"
-    try:
-        ch = channels_col.find_one({"channel_id": int(channel_id)})
-        if ch:
-            ch_name = ch.get('name') or f"Channel {channel_id}"
-    except Exception:
-        pass
-    
-    # Get user name
-    uname = None
-    fname = None
-    try:
-        seen = seen_users_col.find_one({"user_id": user_id})
-        if seen:
-            uname = seen.get('username')
-            fname = seen.get('first_name')
-    except Exception:
-        pass
-    if not uname and not fname:
+    if int(channel_id) not in _admin_channel_ids():
+        bot.answer_callback_query(call.id, "Channel is not managed by this admin.", show_alert=True)
+        return
+    sub = users_col.find_one({
+        "user_id": {"$in": [user_id, str(user_id)]},
+        "channel_id": {"$in": [int(channel_id), str(channel_id)]},
+    })
+    if not sub or not is_active_subscription(sub):
+        bot.answer_callback_query(call.id, "No active subscription in this channel.", show_alert=True)
+        return
+    channel = channels_col.find_one({"channel_id": {"$in": [int(channel_id), str(channel_id)]}}) or {}
+    identity = seen_users_col.find_one({"user_id": {"$in": [user_id, str(user_id)]}}) or {}
+    first = identity.get("first_name") or sub.get("first_name") or "Not available"
+    last = identity.get("last_name") or sub.get("last_name") or "Not available"
+    username = identity.get("username") or sub.get("username")
+    user_name = escape(str(username).lstrip("@")) if username else None
+    username_html = f'<a href="tg://user?id={user_id}">@{user_name}</a>' if user_name else "Not set"
+    def display_date(value):
         try:
-            member = chat_members_col.find_one({"user_id": user_id})
-            if member:
-                fname = member.get('first_name')
-        except Exception:
-            pass
-    
-    if uname:
-        user_label = f"@{uname}"
-    elif fname:
-        user_label = fname
-    else:
-        user_label = f"User {user_id}"
-    
+            if isinstance(value, datetime):
+                return value.strftime("%d %b %Y, %H:%M")
+            return datetime.fromtimestamp(float(value)).strftime("%d %b %Y, %H:%M")
+        except (TypeError, ValueError, OverflowError, OSError):
+            return "Not available"
+    start = sub.get("start_date") or sub.get("created_at")
+    if not start and isinstance(sub.get("_id"), ObjectId):
+        start = sub["_id"].generation_time
+    access_type = sub.get("subscription_type") or "Paid"
+    plan = access_type.replace("_", " ").title()
+    if sub.get("bundle_id"):
+        bundle = offer_bundles_col.find_one({"bundle_id": sub["bundle_id"]}) or {}
+        plan = bundle.get("title") or plan
+    elif sub.get("trial_plan_id"):
+        trial = free_trials_col.find_one({"trial_id": sub["trial_plan_id"]}) or {}
+        plan = trial.get("name") or plan
+    expiry = "Lifetime" if sub.get("lifetime") else display_date(sub.get("expiry"))
+    name = escape(str(channel.get("name") or channel_id))
+    details = (
+        f"👤 <b>User details</b>\n"
+        f"Name: {escape(str(first))} {escape(str(last)) if last != 'Not available' else ''}\n"
+        f"Username: {username_html}\nUser ID: <code>{user_id}</code>\n\n"
+        f"📋 <b>Channel subscription</b>\n"
+        f"Group Name: <b>{name}</b>\nChannel ID: <code>{channel_id}</code>\n"
+        f"Plan: {escape(str(plan))}\nStatus: Active\n"
+        f"Started: {display_date(start)}\nExpires: {expiry}\n\n"
+        "Remove access to this channel only?"
+    )
     markup = InlineKeyboardMarkup()
     markup.add(InlineKeyboardButton("✅ Yes, Remove", callback_data=f"rmuserchconfirm_{user_id}_{channel_id}"))
-    markup.add(InlineKeyboardButton("❌ Cancel", callback_data=f"rmuserchcancel_{user_id}"))
+    markup.add(InlineKeyboardButton("🔙 Back", callback_data=f"rmuserlist_{user_id}"))
     markup.add(InlineKeyboardButton("✖️ Close", callback_data="ui_close"))
-    edit_menu(call.message.chat.id, call.message.message_id,
-        f"⚠️ Remove {user_label} from {ch_name}?",
-        reply_markup=markup, parse_mode="Markdown")
+    edit_menu(call.message.chat.id, call.message.message_id, details, reply_markup=markup, parse_mode="HTML")
+    bot.answer_callback_query(call.id)
 
 
 @bot.callback_query_handler(func=lambda call: call.data.startswith('rmuserchconfirm_'))
@@ -12818,12 +12838,33 @@ def cb_rmuser_ch_do(call):
     admin_channel_ids = _admin_channel_ids()
     try:
         if int(channel_id) in admin_channel_ids:
-            removed, detail = _kick_from_group(channel_id, user_id)
-            if removed:
-                text = f"✅ Removed user `{user_id}` from channel `{channel_id}`."
-                _send_revocation_message(user_id)
+            sub = users_col.find_one({
+                "user_id": {"$in": [user_id, str(user_id)]},
+                "channel_id": {"$in": [int(channel_id), str(channel_id)]},
+            })
+            if not sub or not is_active_subscription(sub):
+                text = "ℹ️ This user no longer has an active subscription in this channel."
             else:
-                text = f"⚠️ Failed to remove user `{user_id}` from channel `{channel_id}`: {detail}"
+                removed, detail = _kick_from_group(sub["channel_id"], sub["user_id"])
+                if removed:
+                    users_col.delete_many({
+                        "user_id": {"$in": [user_id, str(user_id)]},
+                        "channel_id": {"$in": [int(channel_id), str(channel_id)]},
+                    })
+                    channel = channels_col.find_one({"channel_id": {"$in": [int(channel_id), str(channel_id)]}})
+                    name = escape(str((channel or {}).get("name") or channel_id))
+                    text = f"✅ Removed user <code>{user_id}</code> from <b>{name}</b> only."
+                    try:
+                        bot.send_message(
+                            user_id,
+                            f"Your access to <b>{name}</b> was removed by the admin. "
+                            "Your other subscriptions are unchanged.",
+                            parse_mode="HTML", reply_markup=_contact_admin_markup(channel), vanish_delay=None,
+                        )
+                    except Exception as e:
+                        print(f"[remove] notification failed user={user_id}: {e}", flush=True)
+                else:
+                    text = f"⚠️ Failed to remove user `{user_id}` from channel `{channel_id}`: {detail}"
         else:
             text = f"⚠️ Channel `{channel_id}` is not managed by this admin."
     except (TypeError, ValueError):
@@ -12833,7 +12874,7 @@ def cb_rmuser_ch_do(call):
     markup.add(InlineKeyboardButton("🔙 Back to user channels", callback_data=f"rmuserlist_{user_id}"))
     markup.add(InlineKeyboardButton("🔙 Back to subscribers", callback_data="rmuserback"))
     markup.add(InlineKeyboardButton("✖️ Close", callback_data="ui_close"))
-    edit_menu(call.message.chat.id, call.message.message_id, text, reply_markup=markup, parse_mode="Markdown")
+    edit_menu(call.message.chat.id, call.message.message_id, text, reply_markup=markup, parse_mode="HTML" if text.startswith("✅") else "Markdown")
 
 
 @bot.callback_query_handler(func=lambda call: call.data.startswith('rmuserchcancel_'))
