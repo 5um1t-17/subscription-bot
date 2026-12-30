@@ -7041,6 +7041,7 @@ def _admin_menu_markup():
         InlineKeyboardButton("🗄 Database", callback_data="admin_dbstats"),
         InlineKeyboardButton("🖼 Menu Image", callback_data="admin_menuimage"),
     )
+    markup.add(InlineKeyboardButton("🔗 Expire All Bot Links", callback_data="admin_expirelinks"))
     markup.add(InlineKeyboardButton("🧪 Message Tester", callback_data="admin_messagetest"))
     markup.add(InlineKeyboardButton("🎨 Button Styling", callback_data="admin_buttonstyle"))
     markup.add(InlineKeyboardButton("✖️ Close", callback_data="ui_close"))
@@ -7066,6 +7067,76 @@ def show_admin_menu(chat_id, message_id=None):
             pass
     reply = bot.send_message(chat_id, text, reply_markup=markup, parse_mode="HTML", vanish_delay=None)
     track_msg(admin_user_id, reply)
+
+
+def _show_expire_links_confirmation(call):
+    markup = InlineKeyboardMarkup()
+    markup.add(InlineKeyboardButton("Expire all recorded links", callback_data="admin_expirelinks_confirm"))
+    markup.add(InlineKeyboardButton("Cancel", callback_data="admin_home"))
+    edit_menu(
+        call.message.chat.id, call.message.message_id,
+        "⚠️ <b>Expire bot access links?</b>\n\n"
+        "This revokes recorded access links across every managed channel. "
+        "Users will need a newly issued link to join.",
+        reply_markup=markup, parse_mode="HTML", delay=None,
+    )
+
+
+def _expire_all_bot_links_worker(admin_chat_id):
+    links_by_chat = {}
+    try:
+        for record in access_invites_col.find({"status": {"$ne": "revoked"}}):
+            link = record.get("_id")
+            chat_id = record.get("chat_id")
+            if link and chat_id:
+                links_by_chat.setdefault(int(chat_id), set()).add(str(link))
+        for sub in users_col.find({}):
+            try:
+                chat_id = int(sub["channel_id"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            for link in (sub.get("invite_link"), sub.get("backup_invite_link"), *(sub.get("invite_links") or [])):
+                if isinstance(link, str) and link:
+                    links_by_chat.setdefault(chat_id, set()).add(link)
+    except Exception as exc:
+        bot.send_message(admin_chat_id, f"❌ Could not load recorded links: {escape(str(exc))}",
+                         parse_mode="HTML", vanish_delay=None)
+        return
+    succeeded = failed = 0
+    failures = []
+    for chat_id, links in links_by_chat.items():
+        if chat_id not in _admin_channel_ids():
+            continue
+        for link in links:
+            try:
+                bot.revoke_chat_invite_link(chat_id, link)
+                succeeded += 1
+            except Exception as exc:
+                failed += 1
+                if len(failures) < 8:
+                    channel = channels_col.find_one({"channel_id": chat_id}) or {}
+                    failures.append(f"{escape(str(channel.get('name') or chat_id))}: {escape(str(exc))}")
+        access_invites_col.update_many({"_id": {"$in": list(links)}},
+                                       {"$set": {"status": "revoked", "revoked_at": datetime.now()}})
+        users_col.update_many({"channel_id": {"$in": [chat_id, str(chat_id)]}}, {"$unset": {
+            "invite_link": "", "invite_links": "", "backup_invite_link": "", "backup_invite_expires_at": "",
+        }})
+        free_trial_claims_col.update_many({"channel_id": {"$in": [chat_id, str(chat_id)]},
+                                           "status": {"$in": ["pending", "granting", "invite_created", "active"]}},
+                                          {"$set": {"status": "archived"}, "$unset": {"invite_link": ""}})
+    report = f"✅ Expired {succeeded} recorded link(s). Failed: {failed}."
+    if failures:
+        report += "\n\n" + "\n".join(failures)
+    bot.send_message(admin_chat_id, report, parse_mode="HTML", vanish_delay=None)
+
+
+def _expire_all_bot_links(call):
+    bot.answer_callback_query(call.id, "Starting link expiry...")
+    edit_menu(call.message.chat.id, call.message.message_id,
+              "⏳ Revoking recorded bot links across managed channels…",
+              reply_markup=InlineKeyboardMarkup().add(InlineKeyboardButton("Close", callback_data="ui_close")),
+              delay=None)
+    Thread(target=_expire_all_bot_links_worker, args=(call.message.chat.id,), daemon=True).start()
 
 
 @bot.callback_query_handler(func=lambda call: call.data.startswith('admin_'))
@@ -7108,6 +7179,10 @@ def admin_menu_action(call):
         show_global_button_style_menu(chat_id, call.message.message_id)
     elif action == 'admin_messagetest':
         _show_message_test_menu(chat_id, call.message.message_id)
+    elif action == 'admin_expirelinks':
+        _show_expire_links_confirmation(call)
+    elif action == 'admin_expirelinks_confirm':
+        _expire_all_bot_links(call)
     elif action == 'admin_mtest_set':
         _prompt_message_test_user(chat_id, call.message.message_id)
     elif action == 'admin_mtest_demo':
