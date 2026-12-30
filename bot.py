@@ -1238,6 +1238,7 @@ def handle_fj_chat_member_update(update):
         status = getattr(new_member, 'status', None)
         old_member = getattr(update, 'old_chat_member', None)
         if _chat_member_is_present(new_member) and not _chat_member_is_present(old_member):
+            _expire_used_access_invite(update, new_member.user)
             _expire_used_backup_invite(update, new_member.user)
             _notify_admin_of_free_access_join(update, new_member.user)
         
@@ -4633,6 +4634,33 @@ def _sleep_retry_after(e):
         pass
     time.sleep(max(0.5, retry_after))
 
+def _revoke_user_access_invites(chat_id, user_id):
+    """Revoke stored bot-issued links for this user in this chat."""
+    sub_query = {"channel_id": {"$in": [int(chat_id), str(chat_id)]},
+                 "user_id": {"$in": [int(user_id), str(user_id)]}}
+    links = set()
+    for collection in (users_col, free_trial_claims_col):
+        for record in collection.find(sub_query):
+            links.update(link for link in (
+                record.get("invite_link"), record.get("backup_invite_link"),
+                *(record.get("invite_links") or []),
+            ) if isinstance(link, str) and link)
+    failures = []
+    for link in links:
+        try:
+            bot.revoke_chat_invite_link(int(chat_id), link)
+        except Exception as exc:
+            failures.append(str(exc))
+            print(f"[remove] invite revocation failed chat={chat_id} user={user_id}: {exc}", flush=True)
+    if not failures:
+        users_col.update_many(sub_query, {"$unset": {
+            "invite_link": "", "invite_links": "", "backup_invite_link": "", "backup_invite_expires_at": "",
+        }})
+        free_trial_claims_col.update_many(sub_query, {"$set": {"status": "archived"},
+                                                     "$unset": {"invite_link": ""}})
+    return failures
+
+
 def remove_user_from_chat(chat_id, user_id):
     """Kick a user from a channel/group so they lose access immediately.
     Returns (removed: bool, detail: str). The user is unbanned right after the
@@ -4649,11 +4677,13 @@ def remove_user_from_chat(chat_id, user_id):
             if member.status in ('creator', 'administrator'):
                 return False, "That user is a chat admin/owner and cannot be removed by the bot."
             if member.status == 'left':
-                return True, "User was already not in the chat."
+                failures = _revoke_user_access_invites(chat_id, user_id)
+                return True, "User was already not in the chat." + (" Some invites could not be revoked." if failures else "")
             if member.status == 'kicked':
+                failures = _revoke_user_access_invites(chat_id, user_id)
                 try:
                     bot.unban_chat_member(chat_id, user_id, only_if_banned=True)
-                    return True, "User was already banned; the ban was lifted."
+                    return True, "User was already banned; the ban was lifted." + (" Some invites could not be revoked." if failures else "")
                 except Exception as e:
                     return False, f"User is banned, but the bot could not lift the ban: {e}"
             break  # membership known, user is present -> proceed to ban
@@ -4668,6 +4698,7 @@ def remove_user_from_chat(chat_id, user_id):
         except Exception as e:
             return False, f"Could not check membership: {e}"
 
+    invite_failures = _revoke_user_access_invites(chat_id, user_id)
     for attempt in range(3):
         try:
             bot.ban_chat_member(chat_id, user_id)
@@ -4676,7 +4707,10 @@ def remove_user_from_chat(chat_id, user_id):
                 bot.unban_chat_member(chat_id, user_id, only_if_banned=True)
             except Exception:
                 pass
-            return True, "Removed from chat."
+            detail = "Removed from chat."
+            if invite_failures:
+                detail += " Some stored invite links could not be revoked. Check bot invite permissions."
+            return True, detail
         except telebot.apihelper.ApiTelegramException as e:
             if e.error_code == 429:
                 _sleep_retry_after(e)
@@ -4765,6 +4799,9 @@ def cb_free_access_evict(call):
 
     removed, detail = remove_user_from_chat(chat_id, user_id)
     if removed:
+        users_col.delete_many({"channel_id": {"$in": chat_id_values},
+                               "user_id": {"$in": user_id_values},
+                               "subscription_type": {"$in": ["free_group", "free_trial"]}})
         removal_result = free_join_admin_notices_col.update_one(
             {"_id": notice["_id"], "removed_at": {"$exists": False}},
             {"$set": {
@@ -6162,6 +6199,34 @@ def _public_backup_announcement_worker(channel_id):
              "$unset": {"backup_public_announcement_claim": ""}},
         )
         print(f"[backup_announcement] worker failed for {channel_id}: {e}", flush=True)
+
+
+def _expire_used_access_invite(update, user):
+    """Revoke the exact bot-created access link reported on a managed chat join."""
+    invite = getattr(update, "invite_link", None)
+    if not invite or getattr(invite, "creates_join_request", False) or getattr(invite, "is_primary", False):
+        return
+    creator = getattr(invite, "creator", None)
+    bot_user = getattr(bot, "user", None)
+    if creator and not bot_user:
+        try:
+            bot_user = bot.get_me()
+        except Exception as exc:
+            print(f"[access_invite] couldn't identify bot: {exc}", flush=True)
+            return
+    if not creator or not bot_user or creator.id != bot_user.id:
+        return
+    chat_id = int(update.chat.id)
+    if not channels_col.find_one({"channel_id": {"$in": [chat_id, str(chat_id)]}}):
+        return
+    link = getattr(invite, "invite_link", None)
+    if not link:
+        return
+    try:
+        bot.revoke_chat_invite_link(chat_id, link)
+        print(f"[access_invite] revoked used link chat={chat_id}", flush=True)
+    except Exception as exc:
+        print(f"[access_invite] revoke failed chat={chat_id}: {exc}", flush=True)
 
 
 def _expire_used_backup_invite(update, user):
@@ -10980,6 +11045,10 @@ def bundle_approve_handler(call):
                     'bundle_id': doc['bundle_id'], 'reminded_24h': False, 'reminded_1h': False, 'reminded_7d': False}}, upsert=True)
                 result_lines.append(f"• {escape_markdown(name)} — {format_label(duration)}")
             join_label = "🔗 Join Now" if len(doc.get('items', [])) == 1 else f"🔗 Join {str(name)[:48]}"
+            users_col.update_one(
+                {"user_id": user_id, "channel_id": ch_id},
+                {"$set": {"invite_link": link.invite_link}, "$addToSet": {"invite_links": link.invite_link}},
+            )
             join_markup.add(InlineKeyboardButton(join_label, url=link.invite_link))
         except Exception as e:
             errors.append(f"• {escape_markdown(name)}: {e}")
@@ -11302,6 +11371,10 @@ def cout_approve_handler(call):
                 result_lines.append(f"• {escape_markdown(name)} — {format_label(t)}")
 
             join_label = "🔗 Join Now" if len(doc.get('items', [])) == 1 else f"🔗 Join {str(name)[:48]}"
+            users_col.update_one(
+                {"user_id": u_id, "channel_id": ch_id},
+                {"$set": {"invite_link": link.invite_link}, "$addToSet": {"invite_links": link.invite_link}},
+            )
             join_markup.add(InlineKeyboardButton(join_label, url=link.invite_link))
 
             # Log the sale for /stats (itemized, prunable via /cleanup)
@@ -12900,6 +12973,8 @@ def cb_rmuser_ch_do(call):
                     channel = channels_col.find_one({"channel_id": {"$in": [int(channel_id), str(channel_id)]}})
                     name = escape(str((channel or {}).get("name") or channel_id))
                     text = f"✅ Removed user <code>{user_id}</code> from <b>{name}</b> only."
+                    if "could not be revoked" in detail:
+                        text += "\n⚠️ Some invite links could not be revoked. Check the bot's invite permissions."
                     try:
                         bot.send_message(
                             user_id,
@@ -13102,6 +13177,7 @@ def on_chat_member_update(update):
         if status in ('member', 'restricted', 'administrator', 'creator'):
             track_chat_member(chat_id, user.id, getattr(user, 'username', None), getattr(user, 'first_name', None))
             if joined:
+                _expire_used_access_invite(update, user)
                 _expire_used_backup_invite(update, user)
                 _notify_admin_of_free_access_join(update, user)
         elif status in ('left', 'kicked'):
