@@ -67,6 +67,7 @@ from main.ui import (
 )
 
 free_join_admin_notices_col = db["free_join_admin_notices"]
+access_invites_col = db["access_invites"]
 
 def _normalize_button_style_overrides(overrides):
     normalized = dict(overrides or {})
@@ -1171,11 +1172,68 @@ bot.setup_middleware(ForceJoinMiddleware())
 
 # ---- Force Join join-request event tracking ----
 
+ACCESS_INVITE_SECONDS = 24 * 60 * 60
+
+
+def _create_bound_access_invite(chat_id, user_id, expire_date=None):
+    deadline = int(time.time()) + ACCESS_INVITE_SECONDS
+    if expire_date is not None:
+        deadline = min(deadline, int(expire_date))
+    invite = bot.create_chat_invite_link(int(chat_id), creates_join_request=True, expire_date=deadline)
+    try:
+        access_invites_col.insert_one({
+            "_id": invite.invite_link, "chat_id": int(chat_id), "user_id": int(user_id),
+            "expires_at": deadline, "status": "open",
+        })
+    except Exception:
+        bot.revoke_chat_invite_link(int(chat_id), invite.invite_link)
+        raise
+    return invite
+
+
+def _handle_bound_access_request(req):
+    invite = getattr(req, "invite_link", None)
+    link = getattr(invite, "invite_link", None)
+    if not link:
+        return False
+    record = access_invites_col.find_one({"_id": link})
+    if not record:
+        return False
+    chat_id, user_id = int(req.chat.id), int(req.from_user.id)
+    valid = (record["chat_id"] == chat_id and record["user_id"] == user_id
+             and record["expires_at"] > time.time() and record.get("status") == "open")
+    if valid:
+        sub = users_col.find_one({"user_id": {"$in": [user_id, str(user_id)]},
+                                  "channel_id": {"$in": [chat_id, str(chat_id)]}})
+        valid = bool(sub and is_active_subscription(sub))
+    if valid:
+        claim = access_invites_col.update_one({"_id": link, "status": "open"},
+                                             {"$set": {"status": "used"}})
+        valid = bool(claim.modified_count)
+    try:
+        if valid:
+            bot.approve_chat_join_request(chat_id, user_id)
+        else:
+            bot.decline_chat_join_request(chat_id, user_id)
+            try:
+                bot.send_message(user_id, "This invite has expired. Please contact admin for help.", vanish_delay=None)
+            except Exception:
+                pass
+    finally:
+        if valid or record["expires_at"] <= time.time() or record.get("status") != "open":
+            try:
+                bot.revoke_chat_invite_link(chat_id, link)
+            except Exception as exc:
+                print(f"[access_invite] revoke failed: {exc}", flush=True)
+    return True
+
 @bot.chat_join_request_handler()
 def handle_fj_chat_join_request(req):
     """Capture join requests for configured Force Join channels and store them in MongoDB.
     If auto-approve is enabled for this channel, approve the request."""
     try:
+        if _handle_bound_access_request(req):
+            return
         chat_id = req.chat.id
         user_id = req.from_user.id
         invite_link = getattr(req, 'invite_link', None)
@@ -3856,7 +3914,7 @@ def free_group_join_handler(call):
         expiry_ts = None
     existing = users_col.find_one({"user_id": user_id, "channel_id": ch_id})
     try:
-        invite_link = bot.create_chat_invite_link(ch_id, member_limit=1, expire_date=int(expiry_ts) if expiry_ts else None)
+        invite_link = _create_bound_access_invite(ch_id, user_id, int(expiry_ts) if expiry_ts else None)
         link = invite_link.invite_link
     except Exception as e:
         print(f"[free_group_join] create invite error: {e}")
@@ -5900,9 +5958,8 @@ def _send_backup_available_notices(channel_id):
             expiry = None if sub.get("lifetime") else sub.get("expiry")
             if isinstance(expiry, datetime):
                 expiry = expiry.timestamp()
-            invite = bot.create_chat_invite_link(
-                int(channel_id), member_limit=1,
-                expire_date=int(float(expiry)) if expiry is not None else None,
+            invite = _create_bound_access_invite(
+                int(channel_id), user_id, int(float(expiry)) if expiry is not None else None
             )
             users_col.update_many(
                 {**user_query, "backup_notice_claim.token": int(channel_id)},
@@ -5982,15 +6039,17 @@ def _get_or_create_backup_invite(channel_id, user_id, sub):
     expires_at = sub.get("backup_invite_expires_at")
     if isinstance(expires_at, datetime):
         expires_at = expires_at.timestamp()
-    if existing_link and (expires_at is None or float(expires_at) > datetime.now().timestamp()):
+    if existing_link and access_invites_col.find_one({
+        "_id": existing_link, "user_id": int(user_id), "status": "open",
+        "expires_at": {"$gt": time.time()},
+    }):
         return existing_link
 
     expiry = None if sub.get("lifetime") else sub.get("expiry")
     if isinstance(expiry, datetime):
         expiry = expiry.timestamp()
-    invite = bot.create_chat_invite_link(
-        int(channel_id), member_limit=1,
-        expire_date=int(float(expiry)) if expiry is not None else None,
+    invite = _create_bound_access_invite(
+        int(channel_id), user_id, int(float(expiry)) if expiry is not None else None
     )
     users_col.update_one(
         {"_id": sub["_id"]},
@@ -7682,14 +7741,11 @@ def _active_paid_sub_for(user_id, ch_id):
         return sub
     return None
 
-def _create_trial_invite(ch_id, expiry_ts):
+def _create_trial_invite(ch_id, expiry_ts, user_id):
     """Create a single-use invite, optionally expiring at the trial end."""
-    invite_options = {"member_limit": 1}
-    if expiry_ts is not None:
-        invite_options["expire_date"] = expiry_ts
     for attempt in range(3):
         try:
-            return bot.create_chat_invite_link(ch_id, **invite_options)
+            return _create_bound_access_invite(ch_id, user_id, expiry_ts)
         except telebot.apihelper.ApiTelegramException as e:
             if e.error_code == 429:
                 _sleep_retry_after(e)
@@ -7730,6 +7786,10 @@ def _grant_trial_subscription(user_id, trial, claim, ch_id):
             (is_lifetime and stored_exp is None)
             or (stored_exp is not None and _ts_of(stored_exp) > now_ts)
         )
+        and access_invites_col.find_one({
+            "_id": stored_link, "user_id": int(user_id), "status": "open",
+            "expires_at": {"$gt": time.time()},
+        })
     )
     if invite_is_reusable:
         # Reuse the invite already persisted for this claim.
@@ -7745,7 +7805,7 @@ def _grant_trial_subscription(user_id, trial, claim, ch_id):
         except Exception:
             pass
 
-        link = _create_trial_invite(ch_id, expiry_ts)
+        link = _create_trial_invite(ch_id, expiry_ts, user_id)
         if link is None:
             raise RuntimeError("Telegram kept rate-limiting the invite request (429).")
         link_str = link.invite_link
@@ -11033,13 +11093,13 @@ def bundle_approve_handler(call):
             try: bot.unban_chat_member(ch_id, user_id, only_if_banned=True)
             except Exception: pass
             if duration == 'lifetime':
-                link = bot.create_chat_invite_link(ch_id, member_limit=1)
+                link = _create_bound_access_invite(ch_id, user_id)
                 users_col.update_one({'user_id': user_id, 'channel_id': ch_id}, {'$set': {
                     'expiry': None, 'lifetime': True, 'subscription_type': 'bundle',
                     'bundle_id': doc['bundle_id'], 'reminded_24h': True, 'reminded_1h': True, 'reminded_7d': True}}, upsert=True)
                 result_lines.append(f"• {escape_markdown(name)} — Lifetime")
             else:
-                expiry = datetime.now() + timedelta(minutes=int(duration)); link = bot.create_chat_invite_link(ch_id, member_limit=1, expire_date=int(expiry.timestamp()))
+                expiry = datetime.now() + timedelta(minutes=int(duration)); link = _create_bound_access_invite(ch_id, user_id, int(expiry.timestamp()))
                 users_col.update_one({'user_id': user_id, 'channel_id': ch_id}, {'$set': {
                     'expiry': expiry.timestamp(), 'lifetime': False, 'subscription_type': 'bundle',
                     'bundle_id': doc['bundle_id'], 'reminded_24h': False, 'reminded_1h': False, 'reminded_7d': False}}, upsert=True)
@@ -11351,7 +11411,7 @@ def cout_approve_handler(call):
                 pass  # Not in channel / already not banned — safe to ignore
 
             if t == "lifetime":
-                link = bot.create_chat_invite_link(ch_id, member_limit=1)  # single-use invite; expires on first join
+                link = _create_bound_access_invite(ch_id, u_id)
                 users_col.update_one(
                     {"user_id": u_id, "channel_id": ch_id},
                     {"$set": {"expiry": None, "lifetime": True, "reminded_24h": True, "reminded_1h": True, "reminded_7d": True}},
@@ -11362,7 +11422,7 @@ def cout_approve_handler(call):
                 mins = int(t)
                 expiry_datetime = datetime.now() + timedelta(minutes=mins)
                 expiry_ts = int(expiry_datetime.timestamp())
-                link = bot.create_chat_invite_link(ch_id, member_limit=1, expire_date=expiry_ts)
+                link = _create_bound_access_invite(ch_id, u_id, expiry_ts)
                 users_col.update_one(
                     {"user_id": u_id, "channel_id": ch_id},
                     {"$set": {"expiry": expiry_datetime.timestamp(), "lifetime": False, "reminded_24h": False, "reminded_1h": False, "reminded_7d": False}},
